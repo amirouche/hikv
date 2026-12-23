@@ -11,7 +11,11 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        python-version: ['3.9', '3.10', '3.11', '3.12', '3.13', '3.14t', '3.15t']
+        python-version: ['3.9', '3.10', '3.11', '3.12', '3.13', '3.14t']
+        include:
+          # 3.15 is still alpha; don't fail the build on interpreter bugs
+          - python-version: '3.15t'
+            continue-on-error: true
       fail-fast: false
 
     env:
