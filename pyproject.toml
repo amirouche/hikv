@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "bonafide"
+version = "0.1.0"
+description = "Ordered key-value store on SQLite with a thread-safe connection pool, order-preserving keys, and n-tuple indices"
+requires-python = ">=3.9"
+authors = [
+    {name = "Amirouche Boubekki"}
+]
+keywords = ["sqlite", "key-value-store", "ordered-keys", "content-addressed"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Topic :: Database",
+]
+
+[project.urls]
+Repository = "https://github.com/amirouche/bb.py/tree/feature-storage-bonafide"
+
+[tool.setuptools]
+py-modules = ["bonafide"]
+
+[dependency-groups]
+dev = [
+    "pytest>=7.0.0",
+]
