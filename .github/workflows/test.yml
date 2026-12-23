@@ -11,15 +11,12 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        python-version: ['3.9', '3.10', '3.11', '3.12', '3.13t', '3.14t', 'pypy3.11']
+        python-version: ['3.9', '3.10', '3.11', '3.12', '3.13t', '3.14t', 'pypy3.11', 'pypy3.12']
         include:
           # 3.15 is still alpha; don't fail the build on interpreter bugs
           - python-version: '3.15t'
             continue-on-error: true
       fail-fast: false
-
-    env:
-      UV_PYTHON: ${{ matrix.python-version }}
 
     steps:
     # actions/checkout inits a sha1 repo and cannot fetch by sha from this
@@ -39,7 +36,16 @@ jobs:
         enable-cache: true
 
     - name: Set up Python ${{ matrix.python-version }}
-      run: uv python install ${{ matrix.python-version }}
+      run: |
+        if [ "${{ matrix.python-version }}" = "pypy3.12" ]; then
+          # uv does not manage pypy3.12 downloads yet; use the pinned stable release
+          curl -sSL -o pypy.tar.gz "https://downloads.python.org/pypy/pypy3.12-v8.1.1-linux64.tar.gz"
+          tar -xzf pypy.tar.gz
+          echo "UV_PYTHON=$PWD/pypy3.12-v8.1.1-linux64/bin/pypy3" >> "$GITHUB_ENV"
+        else
+          uv python install "${{ matrix.python-version }}"
+          echo "UV_PYTHON=${{ matrix.python-version }}" >> "$GITHUB_ENV"
+        fi
 
     - name: Install dependencies
       run: uv sync
