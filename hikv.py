@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
-Bonafide Storage Primitives
+Hikv Storage Primitives
 
-Bonafide is a storage layer for bb.py that implements an ordered key-value store using SQLite. It provides thread-safe access to the database through a connection pool, ensuring efficient concurrency while respecting SQLite's single-writer constraint.
+Hikv is a storage layer for bb.py that implements an ordered key-value store using SQLite. It provides thread-safe access to the database through a connection pool, ensuring efficient concurrency while respecting SQLite's single-writer constraint.
 """
 
 import sqlite3
@@ -22,7 +22,7 @@ T = TypeVar("T")
 _builtin_bytes = bytes
 
 # Default constants
-DEFAULT_DB_PATH = "bonafide.db"
+DEFAULT_DB_PATH = "hikv.db"
 POOL_SIZE_DEFAULT = 4
 
 
@@ -36,18 +36,18 @@ def pool_size_default() -> int:
 
 
 # Order-preserving encoding constants
-_BONAFIDE_BYTE_NULL = 0x00
-_BONAFIDE_BYTE_BYTES = 0x01
-_BONAFIDE_BYTE_STRING = 0x02
-_BONAFIDE_BYTE_NESTED = 0x03
-_BONAFIDE_BYTE_INT_ZERO = 0x04
-_BONAFIDE_BYTE_INT_POS = 0x05
-_BONAFIDE_BYTE_INT_NEG = 0x06
-_BONAFIDE_BYTE_FLOAT = 0x07
-_BONAFIDE_BYTE_TRUE = 0x08
-_BONAFIDE_BYTE_FALSE = 0x09
-_BONAFIDE_BYTE_UUID = 0x0A
-_BONAFIDE_BYTE_BBH = 0x0B
+_HIKV_BYTE_NULL = 0x00
+_HIKV_BYTE_BYTES = 0x01
+_HIKV_BYTE_STRING = 0x02
+_HIKV_BYTE_NESTED = 0x03
+_HIKV_BYTE_INT_ZERO = 0x04
+_HIKV_BYTE_INT_POS = 0x05
+_HIKV_BYTE_INT_NEG = 0x06
+_HIKV_BYTE_FLOAT = 0x07
+_HIKV_BYTE_TRUE = 0x08
+_HIKV_BYTE_FALSE = 0x09
+_HIKV_BYTE_UUID = 0x0A
+_HIKV_BYTE_BBH = 0x0B
 
 # BBH (Beyond Babel Hash) type for content-addressed references
 BBH = namedtuple("BBH", ["value"])
@@ -63,29 +63,29 @@ def _bytes_write_one(value: Any, nested: bool = False) -> bytes:
     """Encode a single value to bytes with order preservation."""
     if value is None:
         return _builtin_bytes(
-            [_BONAFIDE_BYTE_NULL, 0xFF] if nested else [_BONAFIDE_BYTE_NULL]
+            [_HIKV_BYTE_NULL, 0xFF] if nested else [_HIKV_BYTE_NULL]
         )
     elif isinstance(value, bool):
-        return _builtin_bytes([_BONAFIDE_BYTE_TRUE if value else _BONAFIDE_BYTE_FALSE])
+        return _builtin_bytes([_HIKV_BYTE_TRUE if value else _HIKV_BYTE_FALSE])
     elif isinstance(value, _builtin_bytes):
         return (
-            _builtin_bytes([_BONAFIDE_BYTE_BYTES])
+            _builtin_bytes([_HIKV_BYTE_BYTES])
             + value.replace(b"\x00", b"\x00\xff")
             + b"\x00"
         )
     elif isinstance(value, str):
         return (
-            _builtin_bytes([_BONAFIDE_BYTE_STRING])
+            _builtin_bytes([_HIKV_BYTE_STRING])
             + value.encode("utf-8").replace(b"\x00", b"\x00\xff")
             + b"\x00"
         )
     elif value == 0:
-        return _builtin_bytes([_BONAFIDE_BYTE_INT_ZERO])
+        return _builtin_bytes([_HIKV_BYTE_INT_ZERO])
     elif isinstance(value, int):
         if value > 0:
-            return _builtin_bytes([_BONAFIDE_BYTE_INT_POS]) + struct.pack(">Q", value)
+            return _builtin_bytes([_HIKV_BYTE_INT_POS]) + struct.pack(">Q", value)
         else:
-            return _builtin_bytes([_BONAFIDE_BYTE_INT_NEG]) + struct.pack(
+            return _builtin_bytes([_HIKV_BYTE_INT_NEG]) + struct.pack(
                 ">Q", (1 << 64) - 1 + value
             )
     elif isinstance(value, float):
@@ -95,11 +95,11 @@ def _bytes_write_one(value: Any, nested: bool = False) -> bytes:
             bits = _builtin_bytes(b ^ 0xFF for b in bits)
         else:
             bits = _builtin_bytes([bits[0] ^ 0x80]) + bits[1:]
-        return _builtin_bytes([_BONAFIDE_BYTE_FLOAT]) + bits
+        return _builtin_bytes([_HIKV_BYTE_FLOAT]) + bits
     elif isinstance(value, uuid.UUID):
         # UUIDs are stored as 16 bytes (128 bits)
         # UUID.bytes maintains lexicographic ordering for ULIDs
-        return _builtin_bytes([_BONAFIDE_BYTE_UUID]) + value.bytes
+        return _builtin_bytes([_HIKV_BYTE_UUID]) + value.bytes
     elif isinstance(value, BBH):
         # BBH stores a SHA256 hash (32 bytes)
         # value can be bytes or hex string
@@ -108,13 +108,13 @@ def _bytes_write_one(value: Any, nested: bool = False) -> bytes:
                 raise ValueError(
                     f"BBH bytes must be exactly 32 bytes, got {len(value.value)}"
                 )
-            return _builtin_bytes([_BONAFIDE_BYTE_BBH]) + value.value
+            return _builtin_bytes([_HIKV_BYTE_BBH]) + value.value
         elif isinstance(value.value, str):
             if len(value.value) != 64:
                 raise ValueError(
                     f"BBH hex string must be exactly 64 characters, got {len(value.value)}"
                 )
-            return _builtin_bytes([_BONAFIDE_BYTE_BBH]) + _builtin_bytes.fromhex(
+            return _builtin_bytes([_HIKV_BYTE_BBH]) + _builtin_bytes.fromhex(
                 value.value
             )
         else:
@@ -123,7 +123,7 @@ def _bytes_write_one(value: Any, nested: bool = False) -> bytes:
             )
     elif isinstance(value, (tuple, list)):
         return (
-            _builtin_bytes([_BONAFIDE_BYTE_NESTED])
+            _builtin_bytes([_HIKV_BYTE_NESTED])
             + b"".join(_bytes_write_one(v, True) for v in value)
             + _builtin_bytes([0x00])
         )
@@ -134,16 +134,16 @@ def _bytes_write_one(value: Any, nested: bool = False) -> bytes:
 def _bytes_read_one(data: bytes, pos: int = 0) -> Tuple[Any, int]:
     """Decode a single value from bytes."""
     code = data[pos]
-    if code == _BONAFIDE_BYTE_NULL:
+    if code == _HIKV_BYTE_NULL:
         return (None, pos + 1)
-    elif code == _BONAFIDE_BYTE_BYTES:
+    elif code == _HIKV_BYTE_BYTES:
         end = pos + 1
         while end < len(data):
             if data[end] == 0x00 and (end + 1 >= len(data) or data[end + 1] != 0xFF):
                 break
             end += 1 if data[end] != 0x00 else 2
         return (data[pos + 1 : end].replace(b"\x00\xff", b"\x00"), end + 1)
-    elif code == _BONAFIDE_BYTE_STRING:
+    elif code == _HIKV_BYTE_STRING:
         end = pos + 1
         while end < len(data):
             if data[end] == 0x00 and (end + 1 >= len(data) or data[end + 1] != 0xFF):
@@ -153,33 +153,33 @@ def _bytes_read_one(data: bytes, pos: int = 0) -> Tuple[Any, int]:
             data[pos + 1 : end].replace(b"\x00\xff", b"\x00").decode("utf-8"),
             end + 1,
         )
-    elif code == _BONAFIDE_BYTE_INT_ZERO:
+    elif code == _HIKV_BYTE_INT_ZERO:
         return (0, pos + 1)
-    elif code == _BONAFIDE_BYTE_INT_POS:
+    elif code == _HIKV_BYTE_INT_POS:
         return (struct.unpack(">Q", data[pos + 1 : pos + 9])[0], pos + 9)
-    elif code == _BONAFIDE_BYTE_INT_NEG:
+    elif code == _HIKV_BYTE_INT_NEG:
         val = struct.unpack(">Q", data[pos + 1 : pos + 9])[0]
         return (val - ((1 << 64) - 1), pos + 9)
-    elif code == _BONAFIDE_BYTE_FLOAT:
+    elif code == _HIKV_BYTE_FLOAT:
         bits = bytearray(data[pos + 1 : pos + 9])
         if bits[0] & 0x80:
             bits[0] ^= 0x80
         else:
             bits = _builtin_bytes(b ^ 0xFF for b in bits)
         return (struct.unpack(">d", _builtin_bytes(bits))[0], pos + 9)
-    elif code == _BONAFIDE_BYTE_TRUE:
+    elif code == _HIKV_BYTE_TRUE:
         return (True, pos + 1)
-    elif code == _BONAFIDE_BYTE_FALSE:
+    elif code == _HIKV_BYTE_FALSE:
         return (False, pos + 1)
-    elif code == _BONAFIDE_BYTE_UUID:
+    elif code == _HIKV_BYTE_UUID:
         # UUIDs are stored as 16 bytes (128 bits)
         return (uuid.UUID(bytes=data[pos + 1 : pos + 17]), pos + 17)
-    elif code == _BONAFIDE_BYTE_BBH:
+    elif code == _HIKV_BYTE_BBH:
         # BBH stores a SHA256 hash (32 bytes)
         # Return as hex string for easier use
         hash_bytes = data[pos + 1 : pos + 33]
         return (BBH(hash_bytes.hex()), pos + 33)
-    elif code == _BONAFIDE_BYTE_NESTED:
+    elif code == _HIKV_BYTE_NESTED:
         result = []
         pos += 1
         while pos < len(data):
@@ -227,9 +227,9 @@ def bytes_next(data: _builtin_bytes) -> Optional[_builtin_bytes]:
     return None
 
 
-# Bonafide namedtuple to hold configuration and state
-Bonafide = namedtuple(
-    "Bonafide",
+# Hikv namedtuple to hold configuration and state
+Hikv = namedtuple(
+    "Hikv",
     [
         "db_path",
         "pool_size",
@@ -241,8 +241,8 @@ Bonafide = namedtuple(
 )
 
 # Connection and transaction types
-BonafideCnx = namedtuple("BonafideCnx", ["bonafide", "sqlite"])
-BonafideTxn = namedtuple("BonafideTxn", ["cnx"])
+HikvCnx = namedtuple("HikvCnx", ["hikv", "sqlite"])
+HikvTxn = namedtuple("HikvTxn", ["cnx"])
 
 
 def transactional(func):
@@ -253,9 +253,9 @@ def transactional(func):
     the function executes successfully or raises an exception.
 
     The decorator supports three modes of operation:
-    1. When called with a BonafideCnx: Creates a transaction, executes the function,
+    1. When called with a HikvCnx: Creates a transaction, executes the function,
        commits on success, rolls back on failure, and closes the connection.
-    2. When called with a BonafideTxn: Passes through to the function directly
+    2. When called with a HikvTxn: Passes through to the function directly
        (for nested transactional calls).
     3. When called with unsupported types: Raises NotImplementedError.
 
@@ -272,9 +272,9 @@ def transactional(func):
     """
 
     def wrapper(something, *args, **kwargs):
-        if isinstance(something, BonafideCnx):
+        if isinstance(something, HikvCnx):
             cnx = something
-            txn = BonafideTxn(cnx)
+            txn = HikvTxn(cnx)
             try:
                 out = func(txn, *args, **kwargs)
                 # Commit if no exception occurred
@@ -285,7 +285,7 @@ def transactional(func):
                 raise
             else:
                 return out
-        elif isinstance(something, BonafideTxn):
+        elif isinstance(something, HikvTxn):
             return func(something, *args, **kwargs)
         else:
             msg = "transactional does not support unexpected: {}".format(
@@ -299,7 +299,7 @@ def transactional(func):
 @transactional
 def nstore_add(txn, name: str, items: Tuple) -> None:
     """Add a tuple to the nstore."""
-    nstore = nstore_get(txn.cnx.bonafide, name)
+    nstore = nstore_get(txn.cnx.hikv, name)
     assert len(items) == nstore.n, f"Expected {nstore.n} items, got {len(items)}"
 
     # Add to all permuted indices
@@ -414,7 +414,7 @@ def _nstore_create(prefix: Tuple, n: int, name: str) -> NStore:
 def nstore_new(name: str, prefix: Tuple, n: int) -> NStore:
     """Create a new NStore instance with subspace-based configuration.
 
-    This function creates an NStore that can be looked up by name in the Bonafide
+    This function creates an NStore that can be looked up by name in the Hikv
     configuration, allowing for more flexible nstore management.
 
     Args:
@@ -429,14 +429,14 @@ def nstore_new(name: str, prefix: Tuple, n: int) -> NStore:
     return NStore(prefix=prefix, n=n, indices=indices, name=name)
 
 
-def nstore(bonafide: Bonafide, name: str, n: int) -> NStore:
+def nstore(hikv: Hikv, name: str, n: int) -> NStore:
     """Create and register a new NStore with inferred prefix (name,).
 
     This is a convenience function that creates an NStore with a prefix of (name,)
-    and automatically registers it in the Bonafide subspace.
+    and automatically registers it in the Hikv subspace.
 
     Args:
-        bonafide: Bonafide instance
+        hikv: Hikv instance
         name: Unique name for this nstore instance (used as prefix)
         n: Number of elements in tuples
 
@@ -445,7 +445,7 @@ def nstore(bonafide: Bonafide, name: str, n: int) -> NStore:
     """
     prefix = (name,)
     nstore_instance = nstore_new(name, prefix, n)
-    _nstore_register(bonafide, name, nstore_instance)
+    _nstore_register(hikv, name, nstore_instance)
     return nstore_instance
 
 
@@ -462,22 +462,22 @@ def _nstore_unpermute(items: Tuple, index: List[int]) -> Tuple:
     return tuple(result)
 
 
-def _nstore_register(bonafide: Bonafide, name: str, nstore: NStore) -> None:
-    """Register an NStore instance in the Bonafide subspace.
+def _nstore_register(hikv: Hikv, name: str, nstore: NStore) -> None:
+    """Register an NStore instance in the Hikv subspace.
 
     Args:
-        bonafide: Bonafide instance
+        hikv: Hikv instance
         name: Name to register the nstore under
         nstore: NStore instance to register
     """
-    bonafide.subspace[name] = nstore
+    hikv.subspace[name] = nstore
 
 
-def nstore_get(bonafide: Bonafide, name: str) -> NStore:
-    """Get an NStore instance by name from the Bonafide subspace.
+def nstore_get(hikv: Hikv, name: str) -> NStore:
+    """Get an NStore instance by name from the Hikv subspace.
 
     Args:
-        bonafide: Bonafide instance
+        hikv: Hikv instance
         name: Name of the nstore to retrieve
 
     Returns:
@@ -486,13 +486,13 @@ def nstore_get(bonafide: Bonafide, name: str) -> NStore:
     Raises:
         KeyError: If no nstore with the given name exists
     """
-    return bonafide.subspace[name]
+    return hikv.subspace[name]
 
 
 @transactional
 def nstore_delete(txn, name: str, items: Tuple) -> None:
     """Delete a tuple from the nstore."""
-    nstore = nstore_get(txn.cnx.bonafide, name)
+    nstore = nstore_get(txn.cnx.hikv, name)
     assert len(items) == nstore.n, f"Expected {nstore.n} items, got {len(items)}"
 
     # Delete from all permuted indices
@@ -505,7 +505,7 @@ def nstore_delete(txn, name: str, items: Tuple) -> None:
 @transactional
 def nstore_ask(txn, name: str, items: Tuple) -> bool:
     """Check if a tuple exists in the nstore."""
-    nstore = nstore_get(txn.cnx.bonafide, name)
+    nstore = nstore_get(txn.cnx.hikv, name)
     assert len(items) == nstore.n, f"Expected {nstore.n} items, got {len(items)}"
 
     # Check base index (subspace 0) with the original tuple
@@ -573,7 +573,7 @@ def nstore_query(
     txn, name: str, pattern: Tuple, *patterns: Tuple
 ) -> List[Dict[str, Any]]:
     """Query tuples matching pattern and optional additional where patterns."""
-    nstore = nstore_get(txn.cnx.bonafide, name)
+    nstore = nstore_get(txn.cnx.hikv, name)
     patterns = [pattern] + list(patterns)
 
     # Start with initial empty binding
@@ -628,7 +628,7 @@ def nstore_query(
 @transactional
 def nstore_count(txn, name: str, pattern: Tuple) -> int:
     """Count tuples matching pattern."""
-    nstore = nstore_get(txn.cnx.bonafide, name)
+    nstore = nstore_get(txn.cnx.hikv, name)
     assert len(pattern) == nstore.n, (
         f"Pattern length {len(pattern)} doesn't match nstore size {nstore.n}"
     )
@@ -650,7 +650,7 @@ def nstore_count(txn, name: str, pattern: Tuple) -> int:
 @transactional
 def nstore_bytes(txn, name: str, pattern: Tuple) -> int:
     """Sum the length of bytes in keys and values for tuples matching pattern."""
-    nstore = nstore_get(txn.cnx.bonafide, name)
+    nstore = nstore_get(txn.cnx.hikv, name)
     assert len(pattern) == nstore.n, (
         f"Pattern length {len(pattern)} doesn't match nstore size {nstore.n}"
     )
@@ -669,69 +669,69 @@ def nstore_bytes(txn, name: str, pattern: Tuple) -> int:
     return bytes(txn, key_start, key_end)
 
 
-def _bonafide_worker(bonafide: Bonafide) -> None:
+def _hikv_worker(hikv: Hikv) -> None:
     """
     Worker thread that processes database operations.
     """
     # TODO: implement clean exit shutdown
 
     # Create a new connection for this operation
-    cnx = sqlite3.connect(bonafide.db_path, check_same_thread=False)
+    cnx = sqlite3.connect(hikv.db_path, check_same_thread=False)
     cnx.execute("PRAGMA journal_mode=WAL")
-    cnx = BonafideCnx(bonafide, cnx)
+    cnx = HikvCnx(hikv, cnx)
 
     while True:
         try:
             # Get task from queue
-            task_id, func, args, kwargs, result_queue = bonafide.worker_queue.get()
+            task_id, func, args, kwargs, result_queue = hikv.worker_queue.get()
             try:
                 result = func(cnx, *args, **kwargs)
                 result_queue.put((task_id, result))
             except Exception as e:
                 result_queue.put((task_id, e))
             finally:
-                bonafide.worker_queue.task_done()
+                hikv.worker_queue.task_done()
         except Exception:
             # If any error occurs, continue processing
-            bonafide.worker_queue.task_done()
+            hikv.worker_queue.task_done()
             cnx.sqlite.close()
-            cnx = sqlite3.connect(bonafide.db_path, check_same_thread=False)
+            cnx = sqlite3.connect(hikv.db_path, check_same_thread=False)
             cnx.execute("PRAGMA journal_mode=WAL")
-            cnx = BonafideCnx(bonafide, cnx)
+            cnx = HikvCnx(hikv, cnx)
 
 
-def _start_worker_threads(bonafide: Bonafide, num_threads: int = None) -> None:
+def _start_worker_threads(hikv: Hikv, num_threads: int = None) -> None:
     """
     Start worker threads for processing database operations.
     """
-    num_threads = num_threads if num_threads is not None else bonafide.pool_size
+    num_threads = num_threads if num_threads is not None else hikv.pool_size
 
-    with bonafide.worker_lock:
+    with hikv.worker_lock:
         # Don't start more threads than needed
-        if len(bonafide.worker_threads) >= num_threads:
+        if len(hikv.worker_threads) >= num_threads:
             return
 
         # Start new worker threads
-        for _ in range(num_threads - len(bonafide.worker_threads)):
+        for _ in range(num_threads - len(hikv.worker_threads)):
             thread = threading.Thread(
-                target=_bonafide_worker, args=(bonafide,), daemon=True
+                target=_hikv_worker, args=(hikv,), daemon=True
             )
             thread.start()
-            bonafide.worker_threads.append(thread)
+            hikv.worker_threads.append(thread)
 
 
 def apply(
-    bonafide: Bonafide,
+    hikv: Hikv,
     func: Callable[..., T],
     *args: Any,
     readonly: bool = False,
     **kwargs: Any,
 ) -> T:
     """
-    Execute a function within the bonafide thread.
+    Execute a function within the hikv thread.
 
     Args:
-        bonafide: The Bonafide configuration and state.
+        hikv: The Hikv configuration and state.
         func: The function to execute. It should accept a connection as the first parameter.
         *args: Arguments to pass to the function (after the connection).
         readonly: If False, acquire the worker lock for write operations.
@@ -741,11 +741,11 @@ def apply(
         The result of the function execution.
     """
     # Start worker threads if not already running
-    _start_worker_threads(bonafide)
+    _start_worker_threads(hikv)
 
     # Acquire lock for write operations
     if not readonly:
-        bonafide.worker_lock.acquire()
+        hikv.worker_lock.acquire()
 
     try:
         # Create a result queue for this specific call
@@ -755,7 +755,7 @@ def apply(
         task_id = id(result_queue)
 
         # Put the task in the worker queue
-        bonafide.worker_queue.put((task_id, func, args, kwargs, result_queue))
+        hikv.worker_queue.put((task_id, func, args, kwargs, result_queue))
 
         # Wait for the result
         task_id_result, result = result_queue.get()
@@ -772,7 +772,7 @@ def apply(
     finally:
         # Release lock for write operations
         if not readonly:
-            bonafide.worker_lock.release()
+            hikv.worker_lock.release()
 
 
 @transactional
@@ -1006,9 +1006,9 @@ def new(
     db_path: str = DEFAULT_DB_PATH,
     pool_size: int = None,
     name: str = "kv_store",
-) -> Bonafide:
+) -> Hikv:
     """
-    Create a new Bonafide instance with an initialized table.
+    Create a new Hikv instance with an initialized table.
 
     Args:
         db_path: Path to the SQLite database file.
@@ -1016,14 +1016,14 @@ def new(
         name: Name of the table to create with key and value BLOB fields.
 
     Returns:
-        A Bonafide namedtuple with configuration and state.
+        A Hikv namedtuple with configuration and state.
     """
     # Calculate default pool size if not provided
     if pool_size is None:
         pool_size = pool_size_default()
 
-    # Create the Bonafide instance
-    bonafide = Bonafide(
+    # Create the Hikv instance
+    hikv = Hikv(
         db_path=db_path,
         pool_size=pool_size,
         worker_queue=queue.Queue(),
@@ -1033,7 +1033,7 @@ def new(
     )
 
     # Initialize the table with key and value BLOB fields
-    cnx = sqlite3.connect(bonafide.db_path, check_same_thread=False)
+    cnx = sqlite3.connect(hikv.db_path, check_same_thread=False)
     cnx.execute("PRAGMA journal_mode=WAL")
     cnx.execute(
         f"""
@@ -1046,4 +1046,4 @@ def new(
     cnx.commit()
     cnx.close()
 
-    return bonafide
+    return hikv

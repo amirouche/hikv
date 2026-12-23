@@ -22,9 +22,9 @@ from hikv import (
     BBH,
     Variable,
     NStore,
-    Bonafide,
-    BonafideCnx,
-    BonafideTxn,
+    Hikv,
+    HikvCnx,
+    HikvTxn,
     # Integration test functions
     new,
     apply,
@@ -241,9 +241,9 @@ def test_nstore_creation():
     assert nstore.name == name
 
 
-def test_bonafide_creation():
-    """Test Bonafide namedtuple creation"""
-    bonafide = Bonafide(
+def test_hikv_creation():
+    """Test Hikv namedtuple creation"""
+    db = Hikv(
         db_path="test.db",
         pool_size=4,
         worker_queue=None,
@@ -252,13 +252,13 @@ def test_bonafide_creation():
         subspace={},
     )
 
-    assert bonafide.db_path == "test.db"
-    assert bonafide.pool_size == 4
+    assert db.db_path == "test.db"
+    assert db.pool_size == 4
 
 
-def test_bonafide_cnx_creation():
-    """Test BonafideCnx creation"""
-    bonafide = Bonafide(
+def test_hikv_cnx_creation():
+    """Test HikvCnx creation"""
+    db = Hikv(
         db_path="test.db",
         pool_size=4,
         worker_queue=None,
@@ -269,71 +269,71 @@ def test_bonafide_cnx_creation():
 
     # Create a mock connection
     mock_conn = object()
-    cnx = BonafideCnx(bonafide, mock_conn)
+    cnx = HikvCnx(db, mock_conn)
 
-    assert cnx.bonafide == bonafide
+    assert cnx.hikv == db
     assert cnx.sqlite == mock_conn
 
 
-def test_bonafide_txn_creation():
-    """Test BonafideTxn creation"""
+def test_hikv_txn_creation():
+    """Test HikvTxn creation"""
     # Create a mock connection
     mock_cnx = object()
-    txn = BonafideTxn(mock_cnx)
+    txn = HikvTxn(mock_cnx)
 
     assert txn.cnx == mock_cnx
 
 
 @contextlib.contextmanager
-def temp_bonafide_db(pool_size=2):
-    """Context manager for creating a temporary Bonafide database.
+def temp_hikv_db(pool_size=2):
+    """Context manager for creating a temporary Hikv database.
 
     Yields:
-        bonafide: A Bonafide instance connected to a temporary database
+        db: A Hikv instance connected to a temporary database
     """
     with tempfile.NamedTemporaryFile(suffix=".db", delete=False) as tmp_file:
         db_path = tmp_file.name
 
     try:
-        # Create and yield the Bonafide instance
-        bonafide_instance = new(db_path=db_path, pool_size=pool_size)
-        yield bonafide_instance
+        # Create and yield the Hikv instance
+        db = new(db_path=db_path, pool_size=pool_size)
+        yield db
     finally:
         # Clean up the temporary database file
         if os.path.exists(db_path):
             os.unlink(db_path)
 
 
-def test_bonafide_basic_workflow():
-    """Test the basic bonafide workflow: create, set, get, delete"""
+def test_hikv_basic_workflow():
+    """Test the basic hikv workflow: create, set, get, delete"""
 
-    with temp_bonafide_db(pool_size=2) as bonafide_instance:
+    with temp_hikv_db(pool_size=2) as db:
         # 1. Test basic key-value operations using apply
         # Set a key-value pair
         def set_test_data(cnx):
             set(cnx, b"test_key", b"test_value")
 
-        apply(bonafide_instance, set_test_data)
+        apply(db, set_test_data)
 
         # Get the value back
         def get_test_data(cnx):
             return query(cnx, b"test_key")
 
-        result = apply(bonafide_instance, get_test_data)
+        result = apply(db, get_test_data)
         assert result == b"test_value", f"Expected b'test_value', got {result}"
 
         # Test count
         def count_all(cnx):
             return count(cnx, b"", b"\xff")
 
-        count_result = apply(bonafide_instance, count_all)
+        count_result = apply(db, count_all)
         assert count_result == 1, f"Expected 1 item, got {count_result}"
 
         # Test bytes calculation
         def calc_bytes(cnx):
             return bytes(cnx, b"", b"\xff")
 
-        bytes_result = apply(bonafide_instance, calc_bytes)
+        bytes_result = apply(db, calc_bytes)
         expected_bytes = len(b"test_key") + len(b"test_value")
         assert bytes_result == expected_bytes, (
             f"Expected {expected_bytes}, got {bytes_result}"
@@ -343,11 +343,11 @@ def test_bonafide_basic_workflow():
         def delete_test_data(cnx):
             return delete(cnx, b"test_key")
 
-        delete_count = apply(bonafide_instance, delete_test_data)
+        delete_count = apply(db, delete_test_data)
         assert delete_count == 1, f"Expected 1 deletion, got {delete_count}"
 
         # Verify deletion
-        result_after_delete = apply(bonafide_instance, get_test_data)
+        result_after_delete = apply(db, get_test_data)
         assert result_after_delete is None, (
             f"Expected None after deletion, got {result_after_delete}"
         )
@@ -356,9 +356,9 @@ def test_bonafide_basic_workflow():
 def test_nstore_workflow():
     """Test nstore functionality: create store, add tuples, query, delete"""
 
-    with temp_bonafide_db(pool_size=2) as bonafide_instance:
+    with temp_hikv_db(pool_size=2) as db:
         # 1. Create an nstore for 3-tuples (automatically registered)
-        nstore(bonafide_instance, "test_relations", 3)
+        nstore(db, "test_relations", 3)
 
         # 2. Add some test data
         def add_test_tuples(cnx):
@@ -373,13 +373,13 @@ def test_nstore_workflow():
             for tuple_data in tuples_to_add:
                 nstore_add(cnx, "test_relations", tuple_data)
 
-        apply(bonafide_instance, add_test_tuples)
+        apply(db, add_test_tuples)
 
         # 3. Test nstore_ask (existence check)
         def check_tuple_exists(cnx):
             return nstore_ask(cnx, "test_relations", ("alice", "knows", "bob"))
 
-        exists = apply(bonafide_instance, check_tuple_exists)
+        exists = apply(db, check_tuple_exists)
         assert exists is True, "Expected tuple to exist"
 
         # 4. Test nstore_count
@@ -388,7 +388,7 @@ def test_nstore_workflow():
                 cnx, "test_relations", (Variable("s"), Variable("p"), Variable("o"))
             )
 
-        total_count = apply(bonafide_instance, count_relations)
+        total_count = apply(db, count_relations)
         assert total_count == 4, f"Expected 4 tuples, got {total_count}"
 
         # 5. Test nstore_query with patterns
@@ -398,7 +398,7 @@ def test_nstore_workflow():
                 cnx, "test_relations", ("alice", Variable("p"), Variable("o"))
             )
 
-        alice_results = apply(bonafide_instance, query_alice_relations)
+        alice_results = apply(db, query_alice_relations)
         assert len(alice_results) == 2, (
             f"Expected 2 results for alice, got {len(alice_results)}"
         )
@@ -427,10 +427,10 @@ def test_nstore_workflow():
                     cnx, "test_relations", ("bob", relation["p"], relation["o"])
                 )
 
-        apply(bonafide_instance, delete_bob_relations)
+        apply(db, delete_bob_relations)
 
         # Verify deletion
-        remaining_count = apply(bonafide_instance, count_relations)
+        remaining_count = apply(db, count_relations)
         assert remaining_count == 2, (
             f"Expected 2 tuples after deletion, got {remaining_count}"
         )
@@ -439,7 +439,7 @@ def test_nstore_workflow():
 def test_bbh_functionality():
     """Test BBH (Beyond Babel Hash) functionality"""
 
-    with temp_bonafide_db(pool_size=2) as bonafide_instance:
+    with temp_hikv_db(pool_size=2) as db:
         # 1. Test BBH creation and storage
         test_hash_hex = "a" * 64  # 64 char hex string
         test_bbh = BBH(test_hash_hex)
@@ -448,14 +448,14 @@ def test_bbh_functionality():
             # Store BBH as key and value
             set(cnx, bytes_write((test_bbh,)), bytes_write(("metadata",)))
 
-        apply(bonafide_instance, store_bbh)
+        apply(db, store_bbh)
 
         # 2. Test retrieval and verification
         def retrieve_bbh(cnx):
             encoded_key = bytes_write((test_bbh,))
             return query(cnx, encoded_key)
 
-        result = apply(bonafide_instance, retrieve_bbh)
+        result = apply(db, retrieve_bbh)
         assert result is not None, "Expected to find BBH in storage"
 
         # Decode the result to verify it's our metadata
@@ -466,12 +466,12 @@ def test_bbh_functionality():
 def test_transaction_isolation():
     """Test that transactions are properly isolated"""
 
-    with temp_bonafide_db(pool_size=2) as bonafide_instance:
+    with temp_hikv_db(pool_size=2) as db:
         # 1. Set initial data
         def set_initial_data(cnx):
             set(cnx, b"counter", b"0")
 
-        apply(bonafide_instance, set_initial_data)
+        apply(db, set_initial_data)
 
         # 2. Test multiple concurrent operations
         def increment_counter(cnx):
@@ -488,7 +488,7 @@ def test_transaction_isolation():
         # Apply multiple increments
         results = []
         for i in range(5):
-            result = apply(bonafide_instance, increment_counter)
+            result = apply(db, increment_counter)
             results.append(result)
 
         # Verify final counter value
@@ -496,7 +496,7 @@ def test_transaction_isolation():
             final = query(cnx, b"counter")
             return int(final.decode()) if final else 0
 
-        final_counter = apply(bonafide_instance, get_final_counter)
+        final_counter = apply(db, get_final_counter)
         assert final_counter == 5, (
             f"Expected final counter to be 5, got {final_counter}"
         )
@@ -505,9 +505,9 @@ def test_transaction_isolation():
 def test_nstore_bytes():
     """Test nstore_bytes functionality for calculating storage usage"""
 
-    with temp_bonafide_db(pool_size=2) as bonafide_instance:
+    with temp_hikv_db(pool_size=2) as db:
         # 1. Create an nstore and add some data
-        nstore(bonafide_instance, "test_bytes", 2)
+        nstore(db, "test_bytes", 2)
 
         def add_test_data(cnx):
             # Add some test tuples
@@ -520,25 +520,25 @@ def test_nstore_bytes():
             for tuple_data in tuples_to_add:
                 nstore_add(cnx, "test_bytes", tuple_data)
 
-        apply(bonafide_instance, add_test_data)
+        apply(db, add_test_data)
 
         # 2. Test nstore_bytes with different patterns
         def calc_bytes_for_user(cnx, user):
             return nstore_bytes(cnx, "test_bytes", (user, Variable("data")))
 
         # Calculate bytes for user1
-        user1_bytes = apply(bonafide_instance, calc_bytes_for_user, "user1")
+        user1_bytes = apply(db, calc_bytes_for_user, "user1")
         assert user1_bytes > 0, "Expected positive byte count for user1"
 
         # Calculate bytes for user2
-        user2_bytes = apply(bonafide_instance, calc_bytes_for_user, "user2")
+        user2_bytes = apply(db, calc_bytes_for_user, "user2")
         assert user2_bytes > 0, "Expected positive byte count for user2"
 
         # Calculate bytes for all users
         def calc_all_bytes(cnx):
             return nstore_bytes(cnx, "test_bytes", (Variable("user"), Variable("data")))
 
-        total_bytes = apply(bonafide_instance, calc_all_bytes)
+        total_bytes = apply(db, calc_all_bytes)
         assert total_bytes > 0, "Expected positive total byte count"
 
         # Verify that total bytes is at least as much as individual user bytes
@@ -550,11 +550,11 @@ def test_nstore_bytes():
 def test_transactional_decorator():
     """Test the transactional decorator behavior"""
 
-    with temp_bonafide_db(pool_size=2) as bonafide_instance:
-        # 1. Test that transactional decorator works with BonafideCnx
+    with temp_hikv_db(pool_size=2) as db:
+        # 1. Test that transactional decorator works with HikvCnx
         @transactional
         def test_transactional_function(txn):
-            # This function should work when called with a BonafideCnx
+            # This function should work when called with a HikvCnx
             set(txn, b"test_key", b"test_value")
             result = query(txn, b"test_key")
             return result
@@ -570,7 +570,7 @@ def test_transactional_decorator():
                 "Data should be stored after transactional function"
             )
 
-        apply(bonafide_instance, run_transactional_test)
+        apply(db, run_transactional_test)
 
         # 2. Test that transactional decorator handles exceptions properly
         @transactional
@@ -592,4 +592,4 @@ def test_transactional_decorator():
                 "Temp data should not exist after failed transaction"
             )
 
-        apply(bonafide_instance, test_exception_handling)
+        apply(db, test_exception_handling)
