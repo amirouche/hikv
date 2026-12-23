@@ -44,5 +44,5 @@ jobs:
     - name: Install dependencies
       run: uv sync
 
-    - name: Run tests with pytest
-      run: uv run pytest
+    - name: Run checks (ruff, ty, pytest)
+      run: make check
