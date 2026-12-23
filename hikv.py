@@ -25,6 +25,7 @@ from typing import (
     Optional,
     Tuple,
     TypeVar,
+    Union,
     cast,
 )
 
@@ -303,7 +304,7 @@ def _bytes_read_one(data: bytes, pos: int = 0) -> Tuple[Any, int]:
         raise ValueError(f"Unknown encode type code: {code}")
 
 
-def bytes_write(items: Tuple) -> bytes:
+def bytes_write(items: Union[Tuple, List]) -> bytes:
     """Encode a tuple (or list) to bytes with order preservation.
 
     ``items`` must be a tuple or list; the assert is compiled out under
