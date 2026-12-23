@@ -1122,65 +1122,16 @@ def test_apply_sync_runs_async_func():
         assert apply(db, fn) == b"v"
 
 
-def test_transactional_async_def():
-    """@transactional wraps async def functions with the same savepoint
-    semantics: inner failure rolls back only its own writes"""
-    import asyncio
+def test_transactional_rejects_async_def():
+    """@transactional is sync-only: awaiting inside a transaction would let a
+    savepoint span event-loop suspensions, so async user code must go through
+    apply_async instead (covered by the apply_async tests)"""
 
-    with temp_hikv_db(pool_size=2) as db:
+    async def afn(cnx):
+        pass  # pragma: no cover - never called
 
-        @transactional
-        async def add_both(txn):
-            set(txn, b"x", b"1")
-            set(txn, b"y", b"2")
-            return query(txn, b"x")
-
-        @transactional
-        async def failing(txn):
-            set(txn, b"z", b"3")
-            raise ValueError("boom")
-
-        async def main():
-            r = await apply_async(db, add_both)
-
-            async def outer(cnx):
-                with pytest.raises(ValueError):
-                    await failing(cnx)
-                return query(cnx, b"z")  # savepoint rolled back the inner write
-
-            z = await apply_async(db, outer)
-            return r, z
-
-        r, z = asyncio.run(main())
-        assert r == b"1"
-        assert z is None
-        assert apply(db, lambda cnx: query(cnx, b"x")) == b"1"
-        assert apply(db, lambda cnx: query(cnx, b"y")) == b"2"
-        assert apply(db, lambda cnx: query(cnx, b"z")) is None
-
-
-def test_transactional_async_outer_failure_rolls_back_everything():
-    """An async outer apply() that fails commits nothing, inner ops included"""
-    import asyncio
-
-    with temp_hikv_db(pool_size=1) as db:
-
-        @transactional
-        async def inner(txn):
-            set(txn, b"i", b"1")
-
-        async def failing_outer(cnx):
-            await inner(cnx)
-            set(cnx, b"o", b"1")
-            raise RuntimeError("boom")
-
-        async def main():
-            with pytest.raises(RuntimeError):
-                await apply_async(db, failing_outer)
-
-        asyncio.run(main())
-        assert apply(db, lambda cnx: query(cnx, b"i")) is None
-        assert apply(db, lambda cnx: query(cnx, b"o")) is None
+    with pytest.raises(TypeError, match="apply_async"):
+        transactional(afn)
 
 
 def test_apply_async_concurrent_writes_and_reads():

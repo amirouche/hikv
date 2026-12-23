@@ -396,8 +396,11 @@ _worker_connections_lock = threading.Lock()
 def transactional(func):
     """Decorator that provides transactional behavior for database operations.
 
-    Works with both plain functions and ``async def`` functions: wrapping a
-    coroutine function returns an async wrapper with the same semantics.
+    Sync functions only: ``async def`` is rejected on purpose. Awaiting inside
+    a transaction would let a savepoint span event-loop suspensions (the
+    transaction could be held open across arbitrary async work, interleaving
+    with other tasks on the same connection), so async user code must go
+    through ``apply_async`` instead.
 
     The decorator supports two modes of operation:
     1. When called with a HikvCnx: begins a transaction if none is active,
@@ -416,47 +419,11 @@ def transactional(func):
         A wrapped function that provides transactional behavior.
     """
     if inspect.iscoroutinefunction(func):
-
-        @wraps(func)
-        async def async_wrapper(something, *args, **kwargs):
-            if isinstance(something, HikvCnx):
-                cnx = something
-                if cnx.sqlite.in_transaction:
-                    raise ProgrammingError(
-                        "passing a raw HikvCnx inside an active transaction is not "
-                        "supported (it would skip the savepoint and let an inner "
-                        "failure leave partial writes); pass the HikvTxn handle instead"
-                    )
-                cnx.sqlite.execute("BEGIN")
-                try:
-                    out = await func(HikvTxn(cnx), *args, **kwargs)
-                    cnx.sqlite.commit()
-                except BaseException:
-                    try:
-                        cnx.sqlite.rollback()
-                    except Exception:
-                        pass
-                    raise
-                return out
-            elif isinstance(something, HikvTxn):
-                cnx = something.cnx
-                savepoint = "hikv_sp_%d" % next(_hikv_savepoint_ids)
-                cnx.sqlite.execute("SAVEPOINT %s" % savepoint)
-                try:
-                    out = await func(something, *args, **kwargs)
-                except BaseException:
-                    cnx.sqlite.execute("ROLLBACK TO %s" % savepoint)
-                    cnx.sqlite.execute("RELEASE %s" % savepoint)
-                    raise
-                cnx.sqlite.execute("RELEASE %s" % savepoint)
-                return out
-            else:
-                msg = "transactional does not support unexpected: {}".format(
-                    type(something)
-                )
-                raise NotImplementedError(msg)
-
-        return async_wrapper
+        raise TypeError(
+            "transactional does not support async def functions: awaiting inside "
+            "a transaction would let a savepoint span event-loop suspensions; use "
+            "apply_async(db, fn) for async user code instead"
+        )
 
     @wraps(func)
     def wrapper(something, *args, **kwargs):

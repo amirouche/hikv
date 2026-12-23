@@ -53,20 +53,21 @@ matching — extracted from the [Beyond Babel](https://github.com/amirouche/bb.p
   error. `hikv.apply_async(db, fn)` is the `async def` variant with identical
   semantics that never blocks the event loop, and `fn` itself may be an
   `async def` function (run to completion on the worker thread).
-  `@hikv.transactional` wraps `async def` functions too, with the same
-  semantics: nested calls only use savepoints, so inner operations never
+  `@hikv.transactional` is sync-only — decorating an `async def` raises
+  `TypeError`, because awaiting inside a transaction would let a savepoint
+  span event-loop suspensions; async user code goes through `apply_async`.
+  Nested `@transactional` calls only use savepoints, so inner operations never
   commit on their own; passing a raw `HikvCnx` (e.g. `txn.cnx`)
   mid-transaction raises `ProgrammingError` instead of silently skipping the
   savepoint. The nstore registry is in-memory only: the schema travels with
   the code, not the database file. The default idiom: write database
   functions as `@hikv.transactional`, then run them with `apply()` (or
   `apply_async()`).
-- **Async support** — two equivalent ways to use hikv from `asyncio` code:
+- **Async support** — from `asyncio` code, call
   `hikv.apply_async(db, fn)` (an `async def` variant of `apply()` with
-  identical transactional semantics that never blocks the event loop), and
-  plain `@hikv.transactional` on `async def` functions, which keeps the same
-  commit/rollback/savepoint semantics. The `fn` passed to `apply_async` may
-  itself be `async def` — it is run to completion on the worker thread.
+  identical transactional semantics that never blocks the event loop). The
+  `fn` passed to `apply_async` may itself be `async def` — it is run to
+  completion on the worker thread. `@hikv.transactional` stays sync-only.
 
 ## Install
 
@@ -121,14 +122,13 @@ def range_scan(cnx, lo, hi):
 
 print(hikv.apply(db, range_scan, b"k1", b"k3"))  # [(b'k1', b'v1'), (b'k2', b'v2')]
 
-# async: apply_async never blocks the event loop; @transactional works on
-# async def functions with the same savepoint semantics
+# async: apply_async never blocks the event loop; fn may be async def
+# (@transactional itself is sync-only)
 import asyncio
 
-@hikv.transactional
 async def put_and_get(cnx, key, value):
     hikv.set(cnx, key, value)
-    await asyncio.sleep(0)  # async work is fine inside the transaction
+    await asyncio.sleep(0)
     return hikv.query(cnx, key)
 
 async def main():
@@ -147,7 +147,7 @@ asyncio.run(main())
 | `set` / `query` / `delete` / `count` / `bytes` | key-value operations (transactional) |
 | `bytes_write` / `bytes_read` / `bytes_next` | order-preserving encoding |
 | `nstore` / `nstore_add` / `nstore_ask` / `nstore_query` / `nstore_delete` / `nstore_count` / `nstore_bytes` | n-tuple stores |
-| `transactional` | decorator: commit on success, rollback on error; wraps `async def` functions too |
+| `transactional` | decorator: commit on success, rollback on error; sync functions only (`async def` raises `TypeError` — use `apply_async` for async code) |
 | `BBH` / `Variable` / `NStore` / `Hikv` / `HikvCnx` / `HikvTxn` | core types |
 
 ## About savepoints
