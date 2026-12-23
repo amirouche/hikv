@@ -58,7 +58,9 @@ matching — extracted from the [Beyond Babel](https://github.com/amirouche/bb.p
   commit on their own; passing a raw `HikvCnx` (e.g. `txn.cnx`)
   mid-transaction raises `ProgrammingError` instead of silently skipping the
   savepoint. The nstore registry is in-memory only: the schema travels with
-  the code, not the database file.
+  the code, not the database file. The default idiom: write database
+  functions as `@hikv.transactional`, then run them with `apply()` (or
+  `apply_async()`).
 - **Async support** — two equivalent ways to use hikv from `asyncio` code:
   `hikv.apply_async(db, fn)` (an `async def` variant of `apply()` with
   identical transactional semantics that never blocks the event loop), and
@@ -79,29 +81,45 @@ import hikv
 
 db = hikv.new(db_path="demo.db", pool_size=2)
 
-# key-value
-hikv.apply(db, lambda cnx: hikv.set(cnx, b"hello", b"world"))
-print(hikv.apply(db, lambda cnx: hikv.query(cnx, b"hello")))  # b'world'
+# The default idiom: write @transactional functions, then run them with
+# apply() (or apply_async() below). Nested @transactional calls use
+# savepoints and never commit on their own.
+@hikv.transactional
+def put(cnx, key, value):
+    hikv.set(cnx, key, value)
+
+@hikv.transactional
+def get(cnx, key):
+    return hikv.query(cnx, key)
+
+hikv.apply(db, put, b"hello", b"world")
+print(hikv.apply(db, get, b"hello"))  # b'world'
 
 # n-tuple store with pattern queries
 hikv.nstore(db, "knows", 2)
 
+@hikv.transactional
 def seed(cnx):
     hikv.nstore_add(cnx, "knows", ("alice", "bob"))
     hikv.nstore_add(cnx, "knows", ("bob", "charlie"))
 
 hikv.apply(db, seed)
 
+@hikv.transactional
 def friends_of_alice(cnx):
     return hikv.nstore_query(cnx, "knows", ("alice", hikv.Variable("who")))
 
 print(hikv.apply(db, friends_of_alice))  # [{'who': 'bob'}]
 
 # ordered range scan over encoded keys
-hikv.apply(db, lambda cnx: hikv.set(cnx, b"k1", b"v1"))
-hikv.apply(db, lambda cnx: hikv.set(cnx, b"k2", b"v2"))
-rows = hikv.apply(db, lambda cnx: hikv.query(cnx, b"k1", b"k3"))
-print(rows)  # [(b'k1', b'v1'), (b'k2', b'v2')]
+hikv.apply(db, put, b"k1", b"v1")
+hikv.apply(db, put, b"k2", b"v2")
+
+@hikv.transactional
+def range_scan(cnx, lo, hi):
+    return hikv.query(cnx, lo, hi)
+
+print(hikv.apply(db, range_scan, b"k1", b"k3"))  # [(b'k1', b'v1'), (b'k2', b'v2')]
 
 # async: apply_async never blocks the event loop; @transactional works on
 # async def functions with the same savepoint semantics
