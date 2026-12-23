@@ -5,15 +5,15 @@ Hikv Storage Primitives
 Hikv is a storage layer for bb.py that implements an ordered key-value store using SQLite. It provides thread-safe access to the database through a connection pool, ensuring efficient concurrency while respecting SQLite's single-writer constraint.
 """
 
-import sqlite3
-import threading
+import itertools
 import os
 import queue
-import itertools
+import sqlite3
 import struct
+import threading
 import uuid
 from collections import namedtuple
-from typing import Any, Callable, List, Optional, TypeVar, Dict, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple, TypeVar
 
 # Type variable for function return types
 T = TypeVar("T")
@@ -32,7 +32,8 @@ def pool_size_default() -> int:
     Returns:
         int: Default pool size (2 * CPU count, or 4 if CPU count is not available)
     """
-    return os.cpu_count() * 2 if os.cpu_count() else POOL_SIZE_DEFAULT
+    count = os.cpu_count()
+    return count * 2 if count else POOL_SIZE_DEFAULT
 
 
 # Order-preserving encoding constants
@@ -574,13 +575,13 @@ def nstore_query(
 ) -> List[Dict[str, Any]]:
     """Query tuples matching pattern and optional additional where patterns."""
     nstore = nstore_get(txn.cnx.hikv, name)
-    patterns = [pattern] + list(patterns)
+    all_patterns = [pattern, *patterns]
 
     # Start with initial empty binding
     bindings = [{}]
 
     # Process each pattern
-    for pat in patterns:
+    for pat in all_patterns:
         assert len(pat) == nstore.n, (
             f"Pattern length {len(pat)} doesn't match nstore size {nstore.n}"
         )
@@ -700,7 +701,7 @@ def _hikv_worker(hikv: Hikv) -> None:
             cnx = HikvCnx(hikv, cnx)
 
 
-def _start_worker_threads(hikv: Hikv, num_threads: int = None) -> None:
+def _start_worker_threads(hikv: Hikv, num_threads: Optional[int] = None) -> None:
     """
     Start worker threads for processing database operations.
     """
@@ -782,7 +783,7 @@ def query(
     other: Optional[_builtin_bytes] = None,
     offset: int = 0,
     limit: Optional[int] = None,
-) -> Optional[_builtin_bytes]:
+) -> Any:
     """Query key-value pairs from the database.
 
     Args:
@@ -808,11 +809,11 @@ def query(
         if key <= other:
             # Forward scan: key <= k < other
             query = "SELECT key, value FROM kv_store WHERE key >= ? AND key < ? ORDER BY key ASC"
-            params = [key, other]
+            params: List[Any] = [key, other]
         else:
             # Reverse scan: other <= k < key, descending order
             query = "SELECT key, value FROM kv_store WHERE key >= ? AND key < ? ORDER BY key DESC"
-            params = [other, key]
+            params: List[Any] = [other, key]
 
         if limit is not None:
             query += " LIMIT ?"
@@ -883,7 +884,7 @@ def delete(
         else:
             # Reverse scan: other <= k < key
             base_query = "DELETE FROM kv_store WHERE key >= ? AND key < ?"
-            params = [other, key]
+            params: List[Any] = [other, key]
 
         if limit is not None:
             base_query += " LIMIT ?"
@@ -931,7 +932,7 @@ def bytes(
     else:
         # Reverse scan: other <= k < key, descending order
         base_query = "SELECT key, value FROM kv_store WHERE key >= ? AND key < ? ORDER BY key DESC"
-        params = [other, key]
+        params: List[Any] = [other, key]
 
     if limit is not None:
         base_query += " LIMIT ?"
@@ -984,7 +985,7 @@ def count(
         base_query = (
             "SELECT key FROM kv_store WHERE key >= ? AND key < ? ORDER BY key DESC"
         )
-        params = [other, key]
+        params: List[Any] = [other, key]
 
     if limit is not None:
         base_query += " LIMIT ?"
@@ -1004,7 +1005,7 @@ def count(
 
 def new(
     db_path: str = DEFAULT_DB_PATH,
-    pool_size: int = None,
+    pool_size: Optional[int] = None,
     name: str = "kv_store",
 ) -> Hikv:
     """

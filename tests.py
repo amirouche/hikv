@@ -3,43 +3,43 @@
 Simple tests for core hikv.py functions
 """
 
-import sys
-import os
-import uuid
 import contextlib
+import os
+import sys
 import tempfile
+import uuid
 
 # Add the project root to Python path
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from hikv import (
-    pool_size_default,
-    bytes_write,
-    bytes_read,
-    bytes_next,
-    nstore_indices,
-    nstore_new,
     BBH,
-    Variable,
-    NStore,
     Hikv,
     HikvCnx,
     HikvTxn,
+    NStore,
+    Variable,
+    apply,
+    bytes,
+    bytes_next,
+    bytes_read,
+    bytes_write,
+    count,
+    delete,
     # Integration test functions
     new,
-    apply,
-    set,
-    query,
-    delete,
-    count,
-    bytes,
     nstore,
     nstore_add,
     nstore_ask,
-    nstore_delete,
-    nstore_query,
-    nstore_count,
     nstore_bytes,
+    nstore_count,
+    nstore_delete,
+    nstore_indices,
+    nstore_new,
+    nstore_query,
+    pool_size_default,
+    query,
+    set,
     transactional,
 )
 
@@ -487,7 +487,7 @@ def test_transaction_isolation():
 
         # Apply multiple increments
         results = []
-        for i in range(5):
+        for _ in range(5):
             result = apply(db, increment_counter)
             results.append(result)
 
@@ -582,7 +582,7 @@ def test_transactional_decorator():
             # This should raise an exception and rollback
             try:
                 failing_transactional_function(cnx)
-                assert False, "Expected exception to be raised"
+                raise AssertionError("Expected exception to be raised")
             except ValueError:
                 pass  # Expected
 
