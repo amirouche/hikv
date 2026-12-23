@@ -19,7 +19,6 @@ from collections import namedtuple
 from functools import lru_cache, wraps
 from typing import (
     Any,
-    Awaitable,
     Callable,
     Dict,
     List,
@@ -27,7 +26,6 @@ from typing import (
     Tuple,
     TypeVar,
     cast,
-    overload,
 )
 
 # Type variable for function return types
@@ -917,10 +915,11 @@ def _hikv_worker(hikv: Hikv) -> None:
                 try:
                     result = func(HikvTxn(cnx, readonly), *args, **kwargs)
                     if inspect.iscoroutine(result):
-                        # async def function: run it to completion on this
-                        # worker thread in its own event loop, so all SQL
-                        # executes on the connection's own thread
-                        result = asyncio.run(result)
+                        raise TypeError(
+                            "fn returned a coroutine: functions passed to "
+                            "apply()/apply_async() run inside an open "
+                            "transaction and must be synchronous"
+                        )
                     cnx.sqlite.commit()
                 except BaseException as e:
                     try:
@@ -988,9 +987,17 @@ def apply(
     success and rolled back entirely on error. Nested @transactional
     operations only use savepoints and never commit on their own.
 
+    ``func`` runs inside an open transaction on a pool worker thread, so it
+    must be synchronous and thread-safe. Do not use async code (await) from
+    within a transaction — it is not safe: the transaction would be held open
+    across event-loop suspensions. Async callers should ``await
+    apply_async(db, sync_fn)`` instead. An ``async def`` func raises
+    TypeError.
+
     Args:
         hikv: The Hikv configuration and state.
         func: The function to execute. It receives a HikvTxn as first parameter.
+            Must be a plain (synchronous, thread-safe) function.
         *args: Arguments to pass to the function (after the transaction).
         readonly: If True, skip the worker lock and mark the transaction
             readonly: write operations (set/delete) assert against it in
@@ -1007,9 +1014,15 @@ def apply(
             call runs inline on the worker's connection inside the current
             transaction, using a savepoint, and never commits on its own.
 
-    func may be a plain function or an ``async def`` function; async
-    functions are run to completion on the worker thread.
+    func must be synchronous and thread-safe (see the docstring note above);
+    an ``async def`` func raises TypeError.
     """
+    if inspect.iscoroutinefunction(func):
+        raise TypeError(
+            "apply() does not accept async def functions: fn runs inside an open "
+            "transaction on a worker thread and must be synchronous and "
+            "thread-safe; await apply_async(db, fn) from async callers instead"
+        )
     handled, out = _apply_reentrant(hikv, func, args, kwargs, readonly)
     if handled:
         return cast(T, out)
@@ -1050,18 +1063,6 @@ def _apply_reentrant(
     worker_cnx.sqlite.execute("SAVEPOINT %s" % savepoint)
     try:
         out = func(HikvTxn(worker_cnx, readonly), *args, **kwargs)
-        if inspect.iscoroutine(out):
-            try:
-                asyncio.get_running_loop()
-            except RuntimeError:
-                # No event loop on this worker thread: drive the coroutine here
-                out = asyncio.run(out)
-            else:
-                raise ProgrammingError(
-                    "cannot run an async function from a synchronous apply() on "
-                    "a worker thread that already runs an event loop; use "
-                    "`await apply_async(...)` instead"
-                )
     except BaseException:
         worker_cnx.sqlite.execute("ROLLBACK TO %s" % savepoint)
         worker_cnx.sqlite.execute("RELEASE %s" % savepoint)
@@ -1108,45 +1109,28 @@ def _apply_submit(
         return task_id, result_queue, lock_held
 
 
-@overload
-async def apply_async(
-    hikv: Hikv,
-    func: Callable[..., Awaitable[T]],
-    *args: Any,
-    readonly: bool = False,
-    **kwargs: Any,
-) -> T: ...
-
-
-@overload
 async def apply_async(
     hikv: Hikv,
     func: Callable[..., T],
     *args: Any,
     readonly: bool = False,
     **kwargs: Any,
-) -> T: ...
-
-
-async def apply_async(
-    hikv: Hikv,
-    func: Callable[..., Any],
-    *args: Any,
-    readonly: bool = False,
-    **kwargs: Any,
-) -> Any:
+) -> T:
     """Async variant of apply(): run func atomically on a worker thread without
     blocking the event loop.
 
-    func may be a plain function or an ``async def`` function (run to
-    completion on the worker thread); @transactional async functions work
-    inside it. All semantics of apply() hold: single transaction per call,
-    savepoint-only nesting, ProgrammingError on a closed instance, and
-    reentrant calls from a worker run inline on the worker's connection.
+    All semantics of apply() hold: single transaction per call,
+    savepoint-only nesting, ProgrammingError on a closed instance. func runs
+    inside an open transaction on a pool worker thread, so it must be
+    synchronous and thread-safe — an ``async def`` func raises TypeError.
+    Awaiting inside a transaction is not safe (the transaction would be held
+    open across event-loop suspensions); the async-ness belongs to the caller:
+    ``await apply_async(db, sync_fn)``.
 
     Args:
         hikv: The Hikv configuration and state.
-        func: The function to execute. It receives a HikvTxn as first parameter.
+        func: The function to execute. It receives a HikvTxn as first
+            parameter. Must be a plain (synchronous, thread-safe) function.
         *args: Arguments to pass to the function (after the transaction).
         readonly: If True, skip the worker lock and mark the transaction
             readonly (see apply()).
@@ -1155,35 +1139,34 @@ async def apply_async(
     Returns:
         The result of the function execution.
     """
-    # Reentrant call from one of this instance's worker threads (e.g. an
-    # `await apply_async(...)` inside a function running on a worker): run
-    # inline in the current transaction instead of enqueueing a task the busy
-    # worker could never run. This check must happen on the calling thread,
-    # before any delegation to the executor.
+    if inspect.iscoroutinefunction(func):
+        raise TypeError(
+            "apply_async() does not accept async def functions: fn runs inside "
+            "an open transaction on a worker thread and must be synchronous and "
+            "thread-safe; awaiting inside a transaction is not safe"
+        )
+    # If called from one of this instance's worker threads (e.g. a nested
+    # event loop inside fn), run inline via a savepoint: enqueueing a task
+    # would deadlock the busy worker. This check must happen on the calling
+    # thread, before any delegation to the executor.
     with _worker_connections_lock:
         worker_cnx = _worker_connections.get(threading.get_ident())
     if worker_cnx is not None and worker_cnx.hikv is hikv:
         savepoint = "hikv_sp_%d" % next(_hikv_savepoint_ids)
         worker_cnx.sqlite.execute("SAVEPOINT %s" % savepoint)
         try:
-            if inspect.iscoroutinefunction(func):
-                out = await func(HikvTxn(worker_cnx, readonly), *args, **kwargs)
-            else:
-                out = func(HikvTxn(worker_cnx, readonly), *args, **kwargs)
-                if inspect.iscoroutine(out):
-                    out = await out
+            out = func(HikvTxn(worker_cnx, readonly), *args, **kwargs)
         except BaseException:
             worker_cnx.sqlite.execute("ROLLBACK TO %s" % savepoint)
             worker_cnx.sqlite.execute("RELEASE %s" % savepoint)
             raise
         worker_cnx.sqlite.execute("RELEASE %s" % savepoint)
         return out
-
-    # Non-reentrant: run the whole blocking apply() (locks, enqueue, wait,
-    # release) on one executor thread, so the event loop is never blocked.
-    # One executor thread per in-flight call keeps the lock ordering acyclic:
-    # executor threads only ever wait on workers, and workers never wait on
-    # executor threads.
+    # Run the whole blocking apply() (locks, enqueue, wait, release) on one
+    # executor thread, so the event loop is never blocked. One executor
+    # thread per in-flight call keeps the lock ordering acyclic: executor
+    # threads only ever wait on workers, and workers never wait on executor
+    # threads.
     result = await asyncio.to_thread(apply, hikv, func, *args, readonly=readonly, **kwargs)
     return cast(T, result)
 

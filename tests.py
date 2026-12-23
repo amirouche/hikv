@@ -1096,30 +1096,35 @@ def test_apply_async_basic():
         assert asyncio.run(main()) == b"v"
 
 
-def test_apply_async_with_async_def_function():
-    """apply_async runs async def functions to completion on the worker"""
-    import asyncio
+def test_apply_rejects_async_def():
+    """fn passed to apply() runs inside an open transaction on a worker thread
+    and must be synchronous and thread-safe: async def raises TypeError"""
+    from typing import Any
 
-    with temp_hikv_db(pool_size=2) as db:
-
-        async def fn(cnx):
-            await asyncio.sleep(0)  # actually suspend
-            set(cnx, b"a", b"1")
-            return query(cnx, b"a")
-
-        assert asyncio.run(apply_async(db, fn)) == b"1"
-        assert apply(db, lambda cnx: query(cnx, b"a")) == b"1"
-
-
-def test_apply_sync_runs_async_func():
-    """sync apply() transparently drives coroutine functions on the worker"""
     with temp_hikv_db(pool_size=1) as db:
 
-        async def fn(cnx):
-            set(cnx, b"k", b"v")
-            return query(cnx, b"k")
+        async def afn(cnx) -> None:
+            pass  # pragma: no cover - never called
 
-        assert apply(db, fn) == b"v"
+        afn_any: Any = afn  # hide the coroutine type: the TypeError is the point
+        with pytest.raises(TypeError, match="apply_async"):
+            apply(db, afn_any)
+
+
+def test_apply_async_rejects_async_def():
+    """Async callers use `await apply_async(db, sync_fn)`; the fn itself must
+    be sync — awaiting inside a transaction is not safe"""
+    import asyncio
+    from typing import Any
+
+    with temp_hikv_db(pool_size=1) as db:
+
+        async def afn(cnx) -> None:
+            pass  # pragma: no cover - never called
+
+        afn_any: Any = afn
+        with pytest.raises(TypeError, match="transaction"):
+            asyncio.run(apply_async(db, afn_any))
 
 
 def test_transactional_rejects_async_def():
@@ -1174,9 +1179,11 @@ def test_apply_async_does_not_block_event_loop():
                     ticks += 1
                     await asyncio.sleep(0.001)
 
-            async def slow(cnx):
+            def slow(cnx):
+                import time
+
                 set(cnx, b"slow", b"1")
-                await asyncio.sleep(0.05)  # sleeps the worker thread, not the loop
+                time.sleep(0.05)  # sleeps the worker thread, not the event loop
                 return b"done"
 
             t = asyncio.create_task(ticker())
@@ -1219,21 +1226,23 @@ def test_apply_async_readonly_forbids_writes():
         assert asyncio.run(main()) is None
 
 
-def test_reentrant_apply_async_runs_inline():
-    """`await apply_async(...)` from inside a function running on a worker
-    runs inline via a savepoint, even with pool_size=1 (no deadlock)"""
+def test_reentrant_apply_async_from_worker():
+    """An async caller that happens to run on a worker thread still works:
+    apply_async delegates to apply(), whose reentrant path runs inline via a
+    savepoint (no deadlock, even with pool_size=1)"""
     import asyncio
 
     with temp_hikv_db(pool_size=1) as db:
 
-        async def inner(cnx):
+        def inner(cnx):
             set(cnx, b"inner", b"1")
             return query(cnx, b"inner")
 
-        async def outer(cnx):
+        def outer(cnx):
             set(cnx, b"outer", b"1")
-            return await apply_async(db, inner)
+            # sync fn on the worker: run a nested loop that awaits apply_async
+            return asyncio.run(apply_async(db, inner))
 
-        assert asyncio.run(apply_async(db, outer)) == b"1"
+        assert apply(db, outer) == b"1"
         assert apply(db, lambda cnx: query(cnx, b"inner")) == b"1"
         assert apply(db, lambda cnx: query(cnx, b"outer")) == b"1"
