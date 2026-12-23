@@ -758,11 +758,17 @@ def _nstore_bind_pattern(pattern: Tuple, bindings: Dict[str, Any]) -> Tuple:
 
 def _nstore_bind_tuple(
     pattern: Tuple, tuple_items: Tuple, seed: Dict[str, Any]
-) -> Dict[str, Any]:
-    """Bind variables in pattern to values from matching tuple."""
+) -> Optional[Dict[str, Any]]:
+    """Bind variables in pattern to values from matching tuple.
+
+    Returns None when the tuple does not match: a Variable that appears more
+    than once in the pattern must bind to the same value at every position.
+    """
     result = dict(seed)
     for pattern_item, tuple_item in zip(pattern, tuple_items):
         if isinstance(pattern_item, Variable):
+            if pattern_item.name in result and result[pattern_item.name] != tuple_item:
+                return None
             result[pattern_item.name] = tuple_item
     return result
 
@@ -822,9 +828,11 @@ def nstore_query(
                 # Reverse permutation
                 original_tuple = _nstore_unpermute(permuted_tuple, index)
 
-                # Bind variables from pattern
+                # Bind variables from pattern; None means the tuple does not
+                # match (a repeated Variable bound to different values)
                 new_binding = _nstore_bind_tuple(pat, original_tuple, binding)
-                new_bindings.append(new_binding)
+                if new_binding is not None:
+                    new_bindings.append(new_binding)
 
         bindings = new_bindings
 

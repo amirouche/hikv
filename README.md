@@ -14,6 +14,8 @@ matching — extracted from the [Beyond Babel](https://github.com/amirouche/bb.p
 > **Experimental**: research software under active development. No backward
 > compatibility guarantees until v1.
 
+See [LIMITS.md](LIMITS.md) for sharp edges and deliberate limitations.
+
 ## Features
 
 - **Ordered keys** — keys are encoded so that byte-wise (lexicographic) order

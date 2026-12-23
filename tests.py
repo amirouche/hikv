@@ -881,6 +881,24 @@ def test_nstore_query_join_via_shared_variable():
         assert res == [{"s": "alice", "o": "bob", "x": "python"}]
 
 
+def test_nstore_query_repeated_variable_enforces_equality():
+    """A Variable used twice in one pattern must bind to the same value"""
+    with temp_hikv_db(pool_size=1) as db:
+        nstore(db, "rel", 3)
+
+        def seed(cnx):
+            nstore_add(cnx, "rel", ("a", "a", "a"))
+            nstore_add(cnx, "rel", ("a", "b", "a"))
+
+        apply(db, seed)
+        res = apply(
+            db,
+            lambda cnx: nstore_query(cnx, "rel", (Variable("x"), Variable("x"), "a")),
+        )
+        # ("a", "b", "a") must not match: x would bind to both "a" and "b"
+        assert res == [{"x": "a"}]
+
+
 def test_nstore_indices_cached():
     """Permutation indices are computed once per n and cached at runtime"""
     from hikv import _nstore_indices_cached
