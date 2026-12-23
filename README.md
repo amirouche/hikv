@@ -150,6 +150,59 @@ asyncio.run(main())
 | `transactional` | decorator: commit on success, rollback on error; wraps `async def` functions too |
 | `BBH` / `Variable` / `NStore` / `Hikv` / `HikvCnx` / `HikvTxn` | core types |
 
+## About savepoints
+
+hikv uses SQLite `SAVEPOINT`s to make nested transactions safe. A
+`@hikv.transactional` function called with a `HikvTxn` never commits on its
+own: it opens a savepoint, releases it on success (the outer transaction
+decides when to commit), and on failure rolls back *to* the savepoint —
+undoing only that call's writes without aborting the outer transaction.
+
+This is also how `apply()` / `apply_async()` guarantee atomicity: the whole
+`fn` runs in a single transaction on a pooled connection (one `BEGIN`, one
+commit on success, full rollback on error), and every nested
+`@hikv.transactional` call inside it — including reentrant `apply()` /
+`await apply_async()` calls from a worker — only ever uses savepoints. Savepoint
+names are unique per call (`hikv_sp_N`), and writes are serialized through
+the worker lock, so concurrent transactions never interfere.
+
+You get the same semantics for free by composing `@hikv.transactional`
+functions:
+
+```python
+@hikv.transactional
+def set_key(cnx, key, value):
+    hikv.set(cnx, key, value)
+
+@hikv.transactional
+def set_two(cnx):
+    set_key(cnx, b"a", b"1")
+    set_key(cnx, b"b", b"2")
+
+@hikv.transactional
+def failing_inner(cnx):
+    set_key(cnx, b"c", b"3")
+    raise ValueError("boom")
+
+@hikv.transactional
+def outer(cnx):
+    set_two(cnx)
+    try:
+        failing_inner(cnx)
+    except ValueError:
+        pass
+    return hikv.query(cnx, b"c")  # None: inner savepoint rolled back
+
+hikv.apply(db, outer)
+# b"a" and b"b" are committed with the outer transaction;
+# b"c" was rolled back with its own savepoint
+```
+
+One caveat: passing a raw `HikvCnx` (e.g. `txn.cnx`) to a `@hikv.transactional`
+function mid-transaction raises `ProgrammingError`, because that path would
+skip the savepoint and could leave partial writes behind — always pass the
+`HikvTxn` handle.
+
 ## Development
 
 ```bash
