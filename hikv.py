@@ -678,7 +678,9 @@ def _hikv_worker(hikv: Hikv) -> None:
 
     # Create a new connection for this operation
     cnx = sqlite3.connect(hikv.db_path, check_same_thread=False)
-    cnx.execute("PRAGMA journal_mode=WAL")
+    _cur = cnx.execute("PRAGMA journal_mode=WAL")
+    _cur.fetchall()
+    _cur.close()
     cnx = HikvCnx(hikv, cnx)
 
     while True:
@@ -697,7 +699,9 @@ def _hikv_worker(hikv: Hikv) -> None:
             hikv.worker_queue.task_done()
             cnx.sqlite.close()
             cnx = sqlite3.connect(hikv.db_path, check_same_thread=False)
-            cnx.execute("PRAGMA journal_mode=WAL")
+            _cur = cnx.execute("PRAGMA journal_mode=WAL")
+            _cur.fetchall()
+            _cur.close()
             cnx = HikvCnx(hikv, cnx)
 
 
@@ -803,6 +807,7 @@ def query(
             "SELECT value FROM kv_store WHERE key = ?", (key,)
         )
         result = cursor.fetchone()
+        cursor.close()
         return result[0] if result else None
     else:
         # Range query inspired by storage_db_query
@@ -842,6 +847,7 @@ def set(txn, key: _builtin_bytes, value: _builtin_bytes) -> None:
     cursor.execute(
         "INSERT OR REPLACE INTO kv_store (key, value) VALUES (?, ?)", (key, value)
     )
+    cursor.close()
 
 
 @transactional
@@ -874,7 +880,9 @@ def delete(
         # Single key delete
         cursor = txn.cnx.sqlite.cursor()
         cursor.execute("DELETE FROM kv_store WHERE key = ?", (key,))
-        return cursor.rowcount
+        rowcount = cursor.rowcount
+        cursor.close()
+        return rowcount
     else:
         # Range delete
         if key <= other:
@@ -898,7 +906,9 @@ def delete(
 
         cursor = txn.cnx.sqlite.cursor()
         cursor.execute(base_query, params)
-        return cursor.rowcount
+        rowcount = cursor.rowcount
+        cursor.close()
+        return rowcount
 
 
 @transactional
@@ -947,7 +957,9 @@ def bytes(
     # Wrap in SUM query
     query = f"SELECT COALESCE(SUM(LENGTH(key) + LENGTH(value)), 0) FROM ({base_query})"
     cursor = txn.cnx.sqlite.execute(query, params)
-    return cursor.fetchone()[0]
+    row = cursor.fetchone()
+    cursor.close()
+    return row[0]
 
 
 @transactional
@@ -1000,7 +1012,9 @@ def count(
     # Wrap in COUNT query
     query = f"SELECT COUNT(*) FROM ({base_query})"
     cursor = txn.cnx.sqlite.execute(query, params)
-    return cursor.fetchone()[0]
+    row = cursor.fetchone()
+    cursor.close()
+    return row[0]
 
 
 def new(
@@ -1035,7 +1049,9 @@ def new(
 
     # Initialize the table with key and value BLOB fields
     cnx = sqlite3.connect(hikv.db_path, check_same_thread=False)
-    cnx.execute("PRAGMA journal_mode=WAL")
+    _cur = cnx.execute("PRAGMA journal_mode=WAL")
+    _cur.fetchall()
+    _cur.close()
     cnx.execute(
         f"""
         CREATE TABLE IF NOT EXISTS {name} (
