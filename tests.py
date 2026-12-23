@@ -25,6 +25,7 @@ from hikv import (
     ProgrammingError,
     Variable,
     apply,
+    apply_async,
     bytes,
     bytes_next,
     bytes_read,
@@ -203,10 +204,13 @@ def test_nstore_new():
 
 
 def test_bbh_creation_with_bytes():
-    """Test BBH creation with bytes"""
+    """Test BBH creation with bytes: normalized to canonical lowercase hex"""
     hash_bytes = b"\x00" * 32  # 32 bytes
     bbh = BBH(hash_bytes)
-    assert bbh.value == hash_bytes
+    assert bbh.value == "00" * 32  # 32 bytes -> 64 hex chars
+    assert bbh == BBH("0" * 64)  # bytes and hex forms are the same value
+    # encoding roundtrips to the identical value
+    assert bytes_read(bytes_write((bbh,))) == (bbh,)
 
 
 def test_bbh_creation_with_hex_string():
@@ -725,8 +729,10 @@ def test_new_custom_table_name():
         db = new(db_path=db_path, pool_size=1, name="custom")
         apply(db, lambda cnx: set(cnx, b"k", b"v"))
         assert apply(db, lambda cnx: query(cnx, b"k")) == b"v"
-        with pytest.raises(ValueError):
+        with pytest.raises(ProgrammingError):
             new(db_path=db_path, pool_size=1, name='bad"; DROP TABLE x')
+        with pytest.raises(ProgrammingError):
+            new(db_path=db_path, pool_size=1, name="select")  # SQL keyword
         close(db)
     finally:
         for suffix in ("", "-wal", "-shm"):
@@ -917,3 +923,366 @@ def test_delete_has_no_limit_offset():
         assert n == 2
         remaining = apply(db, lambda cnx: count(cnx, bytes_write((0,)), bytes_write((10,))))
         assert remaining == 4
+
+
+def test_memory_db_rejected():
+    """:memory: is rejected: each pooled connection would get its own
+    private in-memory database, so the table would not exist in workers"""
+    with pytest.raises(ProgrammingError):
+        new(":memory:")
+
+
+def test_apply_after_close_raises():
+    """close() is terminal: apply() on a closed instance raises
+    ProgrammingError; a fresh new() on the same path still works"""
+    with tempfile.NamedTemporaryFile(suffix=".db", delete=False) as tmp:
+        db_path = tmp.name
+    try:
+        db = new(db_path=db_path, pool_size=1)
+        apply(db, lambda cnx: set(cnx, b"k", b"v"))
+        close(db)
+        with pytest.raises(ProgrammingError):
+            apply(db, lambda cnx: query(cnx, b"k"))
+        with pytest.raises(ProgrammingError):
+            apply(db, lambda cnx: query(cnx, b"k"), readonly=True)
+        close(db)  # idempotent
+        db2 = new(db_path=db_path, pool_size=1)
+        assert apply(db2, lambda cnx: query(cnx, b"k")) == b"v"
+        close(db2)
+    finally:
+        for suffix in ("", "-wal", "-shm"):
+            path = db_path + suffix
+            if os.path.exists(path):
+                os.unlink(path)
+
+
+def test_close_during_concurrent_applies_does_not_hang():
+    """A task is never enqueued behind a shutdown sentinel: applies racing
+    close() either complete or raise ProgrammingError, never hang"""
+    import threading
+
+    for _ in range(10):
+        with temp_hikv_db(pool_size=2) as db:
+            apply(db, lambda cnx: set(cnx, b"k", b"v"))
+            errors = []
+
+            def spam(errors=errors):
+                while True:
+                    try:
+                        apply(db, lambda cnx: query(cnx, b"k"), readonly=True)
+                    except ProgrammingError:
+                        return  # instance closed: expected
+                    except Exception as e:  # noqa: BLE001
+                        errors.append(e)
+                        return
+
+            t = threading.Thread(target=spam)
+            t.start()
+            close(db)  # temp_hikv_db's finally close() is a no-op (idempotent)
+            t.join(timeout=5)
+            assert not t.is_alive(), "apply() hung while close() was in progress"
+            assert not errors, errors
+
+
+def test_reentrant_apply_runs_inline():
+    """apply() called from inside apply() on the same instance runs inline in
+    the current transaction (savepoint) instead of deadlocking, even with
+    pool_size=1"""
+    with temp_hikv_db(pool_size=1) as db:
+
+        def inner(cnx):
+            set(cnx, b"inner", b"1")
+            return query(cnx, b"inner")
+
+        def outer(cnx):
+            set(cnx, b"outer", b"1")
+            r = apply(db, inner)  # reentrant write apply from the worker
+            r2 = apply(db, lambda c: query(c, b"inner"), readonly=True)
+            return (r, r2)
+
+        assert apply(db, outer) == (b"1", b"1")
+        # committed once, by the outer transaction
+        assert apply(db, lambda cnx: query(cnx, b"inner")) == b"1"
+        assert apply(db, lambda cnx: query(cnx, b"outer")) == b"1"
+
+        # an inner failure rolls back only its own savepoint
+        def failing_inner(cnx):
+            set(cnx, b"partial", b"x")
+            raise ValueError("boom")
+
+        def outer2(cnx):
+            set(cnx, b"keep", b"1")
+            with pytest.raises(ValueError):
+                apply(db, failing_inner)
+            return query(cnx, b"keep")
+
+        assert apply(db, outer2) == b"1"
+        assert apply(db, lambda cnx: query(cnx, b"keep")) == b"1"
+        assert apply(db, lambda cnx: query(cnx, b"partial")) is None
+
+
+def test_raw_hikvcnx_mid_transaction_forbidden():
+    """Passing cnx.cnx (raw HikvCnx) to a @transactional function while a
+    transaction is active raises ProgrammingError: it would skip the savepoint
+    and let an inner failure leave partial writes"""
+    with temp_hikv_db(pool_size=1) as db:
+
+        @transactional
+        def fn(cnx):
+            set(cnx, b"k", b"v")
+
+        with pytest.raises(ProgrammingError):
+            apply(db, lambda cnx: fn(cnx.cnx))
+        assert apply(db, lambda cnx: query(cnx, b"k")) is None
+
+
+def test_transactional_on_bare_hikvcnx_still_works():
+    """Outside any transaction, a raw HikvCnx still starts its own
+    transaction (the standalone use is supported)"""
+    import sqlite3
+
+    with temp_hikv_db(pool_size=1) as db:
+        raw = sqlite3.connect(db.db_path, check_same_thread=False)
+        try:
+
+            @transactional
+            def fn(cnx):
+                set(cnx, b"bare", b"1")
+
+            fn(HikvCnx(db, raw))
+        finally:
+            raw.close()
+        assert apply(db, lambda cnx: query(cnx, b"bare")) == b"1"
+
+
+def test_nstore_indices_large_n_warns():
+    """n > 8 permutation-index generation is exponential: warn the user"""
+    with pytest.warns(RuntimeWarning, match="n=9"):
+        nstore_indices(9)
+
+
+def test_set_requires_bytes_keys_and_values():
+    """set() asserts bytes-only keys and values in debug mode (compiled out
+    under python -O): str keys would be stored as TEXT and silently sort
+    after all BLOBs, breaking the byte-order contract"""
+    with temp_hikv_db(pool_size=1) as db:
+        with pytest.raises(AssertionError):
+            apply(db, lambda cnx: set(cnx, "strkey", b"v"))
+        with pytest.raises(AssertionError):
+            apply(db, lambda cnx: set(cnx, b"k", "strval"))
+        with pytest.raises(AssertionError):
+            apply(db, lambda cnx: set(cnx, b"k", None))
+        assert apply(db, lambda cnx: query(cnx, b"k")) is None
+        assert apply(db, lambda cnx: query(cnx, "strkey")) is None
+
+
+def test_variable_cannot_be_encoded():
+    """Variable is a namedtuple (tuple subclass); encoding it must fail
+    instead of silently storing it as a nested tuple"""
+    with pytest.raises(ValueError):
+        bytes_write((Variable("x"),))
+
+
+def test_apply_async_basic():
+    """apply_async runs sync functions on a worker without blocking the loop"""
+    import asyncio
+
+    with temp_hikv_db(pool_size=2) as db:
+
+        async def main():
+            await apply_async(db, lambda cnx: set(cnx, b"k", b"v"))
+            return await apply_async(db, lambda cnx: query(cnx, b"k"), readonly=True)
+
+        assert asyncio.run(main()) == b"v"
+
+
+def test_apply_async_with_async_def_function():
+    """apply_async runs async def functions to completion on the worker"""
+    import asyncio
+
+    with temp_hikv_db(pool_size=2) as db:
+
+        async def fn(cnx):
+            await asyncio.sleep(0)  # actually suspend
+            set(cnx, b"a", b"1")
+            return query(cnx, b"a")
+
+        assert asyncio.run(apply_async(db, fn)) == b"1"
+        assert apply(db, lambda cnx: query(cnx, b"a")) == b"1"
+
+
+def test_apply_sync_runs_async_func():
+    """sync apply() transparently drives coroutine functions on the worker"""
+    with temp_hikv_db(pool_size=1) as db:
+
+        async def fn(cnx):
+            set(cnx, b"k", b"v")
+            return query(cnx, b"k")
+
+        assert apply(db, fn) == b"v"
+
+
+def test_transactional_async_def():
+    """@transactional wraps async def functions with the same savepoint
+    semantics: inner failure rolls back only its own writes"""
+    import asyncio
+
+    with temp_hikv_db(pool_size=2) as db:
+
+        @transactional
+        async def add_both(txn):
+            set(txn, b"x", b"1")
+            set(txn, b"y", b"2")
+            return query(txn, b"x")
+
+        @transactional
+        async def failing(txn):
+            set(txn, b"z", b"3")
+            raise ValueError("boom")
+
+        async def main():
+            r = await apply_async(db, add_both)
+
+            async def outer(cnx):
+                with pytest.raises(ValueError):
+                    await failing(cnx)
+                return query(cnx, b"z")  # savepoint rolled back the inner write
+
+            z = await apply_async(db, outer)
+            return r, z
+
+        r, z = asyncio.run(main())
+        assert r == b"1"
+        assert z is None
+        assert apply(db, lambda cnx: query(cnx, b"x")) == b"1"
+        assert apply(db, lambda cnx: query(cnx, b"y")) == b"2"
+        assert apply(db, lambda cnx: query(cnx, b"z")) is None
+
+
+def test_transactional_async_outer_failure_rolls_back_everything():
+    """An async outer apply() that fails commits nothing, inner ops included"""
+    import asyncio
+
+    with temp_hikv_db(pool_size=1) as db:
+
+        @transactional
+        async def inner(txn):
+            set(txn, b"i", b"1")
+
+        async def failing_outer(cnx):
+            await inner(cnx)
+            set(cnx, b"o", b"1")
+            raise RuntimeError("boom")
+
+        async def main():
+            with pytest.raises(RuntimeError):
+                await apply_async(db, failing_outer)
+
+        asyncio.run(main())
+        assert apply(db, lambda cnx: query(cnx, b"i")) is None
+        assert apply(db, lambda cnx: query(cnx, b"o")) is None
+
+
+def test_apply_async_concurrent_writes_and_reads():
+    """Concurrent apply_async calls: writes serialize, reads interleave, all
+    results are delivered"""
+    import asyncio
+
+    with temp_hikv_db(pool_size=4) as db:
+
+        async def main():
+            async def write(i):
+                await apply_async(db, lambda cnx: set(cnx, bytes_write((i,)), b"v"))
+                return await apply_async(
+                    db, lambda cnx: query(cnx, bytes_write((i,))), readonly=True
+                )
+
+            return await asyncio.gather(*[write(i) for i in range(20)])
+
+        results = asyncio.run(main())
+        assert results == [b"v"] * 20
+        assert (
+            apply(db, lambda cnx: count(cnx, bytes_write((0,)), bytes_write((100,))))
+            == 20
+        )
+
+
+def test_apply_async_does_not_block_event_loop():
+    """While an apply_async write is in flight on a worker, the event loop
+    keeps running other tasks"""
+    import asyncio
+
+    with temp_hikv_db(pool_size=1) as db:
+
+        async def main():
+            ticks = 0
+
+            async def ticker():
+                nonlocal ticks
+                while True:
+                    ticks += 1
+                    await asyncio.sleep(0.001)
+
+            async def slow(cnx):
+                set(cnx, b"slow", b"1")
+                await asyncio.sleep(0.05)  # sleeps the worker thread, not the loop
+                return b"done"
+
+            t = asyncio.create_task(ticker())
+            r = await apply_async(db, slow)
+            t.cancel()
+            return r, ticks
+
+        r, ticks = asyncio.run(main())
+        assert r == b"done"
+        assert ticks > 5, f"event loop was blocked: only {ticks} ticks"
+
+
+def test_apply_async_after_close_raises():
+    import asyncio
+
+    with tempfile.NamedTemporaryFile(suffix=".db", delete=False) as tmp:
+        db_path = tmp.name
+    try:
+        db = new(db_path=db_path, pool_size=1)
+        close(db)
+        with pytest.raises(ProgrammingError):
+            asyncio.run(apply_async(db, lambda cnx: query(cnx, b"k")))
+    finally:
+        for suffix in ("", "-wal", "-shm"):
+            path = db_path + suffix
+            if os.path.exists(path):
+                os.unlink(path)
+
+
+def test_apply_async_readonly_forbids_writes():
+    import asyncio
+
+    with temp_hikv_db(pool_size=1) as db:
+
+        async def main():
+            with pytest.raises(AssertionError):
+                await apply_async(db, lambda cnx: set(cnx, b"k", b"v"), readonly=True)
+            return await apply_async(db, lambda cnx: query(cnx, b"k"), readonly=True)
+
+        assert asyncio.run(main()) is None
+
+
+def test_reentrant_apply_async_runs_inline():
+    """`await apply_async(...)` from inside a function running on a worker
+    runs inline via a savepoint, even with pool_size=1 (no deadlock)"""
+    import asyncio
+
+    with temp_hikv_db(pool_size=1) as db:
+
+        async def inner(cnx):
+            set(cnx, b"inner", b"1")
+            return query(cnx, b"inner")
+
+        async def outer(cnx):
+            set(cnx, b"outer", b"1")
+            return await apply_async(db, inner)
+
+        assert asyncio.run(apply_async(db, outer)) == b"1"
+        assert apply(db, lambda cnx: query(cnx, b"inner")) == b"1"
+        assert apply(db, lambda cnx: query(cnx, b"outer")) == b"1"

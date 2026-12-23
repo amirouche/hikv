@@ -5,6 +5,8 @@ Hikv Storage Primitives
 Hikv is a storage layer for bb.py that implements an ordered key-value store using SQLite. It provides thread-safe access to the database through a connection pool, ensuring efficient concurrency while respecting SQLite's single-writer constraint.
 """
 
+import asyncio
+import inspect
 import itertools
 import os
 import queue
@@ -12,9 +14,21 @@ import sqlite3
 import struct
 import threading
 import uuid
+import warnings
 from collections import namedtuple
 from functools import lru_cache, wraps
-from typing import Any, Callable, Dict, List, Optional, Tuple, TypeVar
+from typing import (
+    Any,
+    Awaitable,
+    Callable,
+    Dict,
+    List,
+    Optional,
+    Tuple,
+    TypeVar,
+    cast,
+    overload,
+)
 
 # Type variable for function return types
 T = TypeVar("T")
@@ -37,6 +51,34 @@ class ProgrammingError(HikvException):
 # a given database file open at a time, so the worker lock is authoritative
 _open_dbs: Dict[str, "Hikv"] = {}
 _open_dbs_lock = threading.Lock()
+
+# Closed Hikv instances, keyed by id(): a strong reference is kept so the id
+# is never recycled while the entry exists. apply() on a closed instance
+# raises ProgrammingError instead of resurrecting worker threads.
+_closed_dbs: Dict[int, "Hikv"] = {}
+# Serializes apply()'s closed-check + task enqueue against close()'s
+# closed-marking + sentinel enqueue, so a task is never queued behind a
+# shutdown sentinel (which would hang apply() forever).
+_lifecycle_lock = threading.Lock()
+
+# SQLite keywords (https://sqlite.org/lang_keywords.html); table names that
+# are keywords are rejected because they are interpolated into SQL unquoted.
+_SQLITE_KEYWORDS = frozenset("""
+ABORT ACTION ADD AFTER ALL ALTER ALWAYS ANALYZE AND AS ASC ATTACH
+AUTOINCREMENT BEFORE BEGIN BETWEEN BY CASCADE CASE CAST CHECK COLLATE
+COLUMN COMMIT CONFLICT CONSTRAINT CREATE CROSS CURRENT CURRENT_DATE
+CURRENT_TIME CURRENT_TIMESTAMP DATABASE DEFAULT DEFERRABLE DEFERRED DELETE
+DESC DETACH DISTINCT DO DROP EACH ELSE END ESCAPE EXCEPT EXCLUDE EXCLUSIVE
+EXISTS EXPLAIN FAIL FILTER FIRST FOLLOWING FOR FOREIGN FROM FULL GENERATED
+GLOB GROUP GROUPS HAVING IF IGNORE IMMEDIATE IN INDEX INDEXED INITIALLY
+INNER INSERT INSTEAD INTERSECT INTO IS ISNULL JOIN KEY LAST LEFT LIKE LIMIT
+MATCH MATERIALIZED NATURAL NO NOT NOTHING NOTNULL NULL NULLS OF OFFSET ON
+OR ORDER OTHERS OUTER OVER PARTITION PLAN PRAGMA PRECEDING PRIMARY QUERY
+RAISE RANGE RECURSIVE REFERENCES REGEXP REINDEX RELEASE RENAME REPLACE
+RESTRICT RETURNING RIGHT ROLLBACK ROW ROWS SAVEPOINT SCHEMA SELECT SET TABLE
+TEMP TEMPORARY THEN TIES TO TRANSACTION TRIGGER UNBOUNDED UNION UNIQUE
+UPDATE USING VACUUM VALUES VIEW VIRTUAL WHEN WHERE WINDOW WITH WITHOUT
+""".split())
 
 # Default constants
 DEFAULT_DB_PATH = "hikv.db"
@@ -74,13 +116,38 @@ _HIKV_BYTE_BBH = 0x0B
 
 # BBH (Beyond Babel Hash) type for content-addressed references
 class BBH(namedtuple("BBH", ["value"])):
-    """32-byte content-addressed hash. Hex strings are normalized to lowercase."""
+    """32-byte content-addressed hash, canonically stored as a lowercase hex string.
+
+    Bytes (exactly 32) and hex strings (exactly 64 chars) are both accepted at
+    construction and normalized to the hex form, so ``BBH(b"...") == BBH("...")``
+    and ``bytes_read(bytes_write((bbh,))) == (bbh,)``.
+    """
 
     __slots__ = ()
 
     def __new__(cls, value):
-        if isinstance(value, str):
+        if isinstance(value, _builtin_bytes):
+            if len(value) != 32:
+                raise ValueError(
+                    f"BBH bytes must be exactly 32 bytes, got {len(value)}"
+                )
+            value = value.hex()
+        elif isinstance(value, str):
             value = value.lower()
+            if len(value) != 64:
+                raise ValueError(
+                    f"BBH hex string must be exactly 64 characters, got {len(value)}"
+                )
+            try:
+                _builtin_bytes.fromhex(value)
+            except ValueError:
+                raise ValueError(
+                    f"BBH hex string must be hexadecimal, got {value!r}"
+                ) from None
+        else:
+            raise ValueError(
+                f"BBH value must be bytes or hex string, got {type(value)}"
+            )
         return super().__new__(cls, value)
 
 # Variable type for pattern matching
@@ -158,6 +225,10 @@ def _bytes_write_one(value: Any, nested: bool = False) -> bytes:
             raise ValueError(
                 f"BBH value must be bytes or hex string, got {type(value.value)}"
             )
+    elif isinstance(value, Variable):
+        # Variable is a namedtuple (a tuple subclass); without this check it
+        # would silently encode as a nested tuple instead of failing
+        raise ValueError("Variable cannot be encoded as a key; bind it first")
     elif isinstance(value, (tuple, list)):
         return (
             _builtin_bytes([_HIKV_BYTE_NESTED])
@@ -315,9 +386,18 @@ class HikvTxn(namedtuple("HikvTxn", ["cnx", "readonly"])):
 
 _hikv_savepoint_ids = itertools.count()
 
+# thread ident -> HikvCnx of hikv worker threads, so a reentrant apply() from
+# inside a worker can run inline on the worker's own connection instead of
+# deadlocking on the non-reentrant worker lock
+_worker_connections: Dict[int, HikvCnx] = {}
+_worker_connections_lock = threading.Lock()
+
 
 def transactional(func):
     """Decorator that provides transactional behavior for database operations.
+
+    Works with both plain functions and ``async def`` functions: wrapping a
+    coroutine function returns an async wrapper with the same semantics.
 
     The decorator supports two modes of operation:
     1. When called with a HikvCnx: begins a transaction if none is active,
@@ -335,14 +415,61 @@ def transactional(func):
     Returns:
         A wrapped function that provides transactional behavior.
     """
+    if inspect.iscoroutinefunction(func):
+
+        @wraps(func)
+        async def async_wrapper(something, *args, **kwargs):
+            if isinstance(something, HikvCnx):
+                cnx = something
+                if cnx.sqlite.in_transaction:
+                    raise ProgrammingError(
+                        "passing a raw HikvCnx inside an active transaction is not "
+                        "supported (it would skip the savepoint and let an inner "
+                        "failure leave partial writes); pass the HikvTxn handle instead"
+                    )
+                cnx.sqlite.execute("BEGIN")
+                try:
+                    out = await func(HikvTxn(cnx), *args, **kwargs)
+                    cnx.sqlite.commit()
+                except BaseException:
+                    try:
+                        cnx.sqlite.rollback()
+                    except Exception:
+                        pass
+                    raise
+                return out
+            elif isinstance(something, HikvTxn):
+                cnx = something.cnx
+                savepoint = "hikv_sp_%d" % next(_hikv_savepoint_ids)
+                cnx.sqlite.execute("SAVEPOINT %s" % savepoint)
+                try:
+                    out = await func(something, *args, **kwargs)
+                except BaseException:
+                    cnx.sqlite.execute("ROLLBACK TO %s" % savepoint)
+                    cnx.sqlite.execute("RELEASE %s" % savepoint)
+                    raise
+                cnx.sqlite.execute("RELEASE %s" % savepoint)
+                return out
+            else:
+                msg = "transactional does not support unexpected: {}".format(
+                    type(something)
+                )
+                raise NotImplementedError(msg)
+
+        return async_wrapper
 
     @wraps(func)
     def wrapper(something, *args, **kwargs):
         if isinstance(something, HikvCnx):
             cnx = something
-            outer = not cnx.sqlite.in_transaction
-            if outer:
-                cnx.sqlite.execute("BEGIN")
+            if cnx.sqlite.in_transaction:
+                raise ProgrammingError(
+                    "passing a raw HikvCnx inside an active transaction is not "
+                    "supported (it would skip the savepoint and let an inner "
+                    "failure leave partial writes); pass the HikvTxn handle instead"
+                )
+            outer = True
+            cnx.sqlite.execute("BEGIN")
             try:
                 out = func(HikvTxn(cnx), *args, **kwargs)
                 if outer:
@@ -379,7 +506,7 @@ def transactional(func):
 @transactional
 def nstore_add(txn, name: str, items: Tuple) -> None:
     """Add a tuple to the nstore."""
-    nstore = nstore_get(txn.cnx.hikv, name)
+    nstore = _nstore_get(txn.cnx.hikv, name)
     assert len(items) == nstore.n, f"Expected {nstore.n} items, got {len(items)}"
 
     # Add to all permuted indices
@@ -411,6 +538,16 @@ def _nstore_indices_verify_coverage(indices: List[List[int]], n: int) -> bool:
 @lru_cache(maxsize=None)
 def _nstore_indices_cached(n: int) -> Tuple[Tuple[int, ...], ...]:
     """Compute the permutation indices for n, cached at runtime."""
+    if n > 8:
+        # C(n, n//2) indices are generated and coverage is verified by
+        # enumerating every combination and permutation: exponential in n.
+        warnings.warn(
+            f"nstore with n={n} needs C(n, n//2) permutation indices and an "
+            "exponential coverage check; this may take a long time and each "
+            "tuple is stored once per index",
+            RuntimeWarning,
+            stacklevel=2,
+        )
     tab = list(range(n))
     cx = list(itertools.combinations(tab, n // 2))
     out: List[List[int]] = []
@@ -570,7 +707,7 @@ def _nstore_register(hikv: Hikv, name: str, nstore: NStore) -> None:
     hikv.subspace[name] = nstore
 
 
-def nstore_get(hikv: Hikv, name: str) -> NStore:
+def _nstore_get(hikv: Hikv, name: str) -> NStore:
     """Get an NStore instance by name from the Hikv subspace.
 
     Args:
@@ -589,7 +726,7 @@ def nstore_get(hikv: Hikv, name: str) -> NStore:
 @transactional
 def nstore_delete(txn, name: str, items: Tuple) -> None:
     """Delete a tuple from the nstore."""
-    nstore = nstore_get(txn.cnx.hikv, name)
+    nstore = _nstore_get(txn.cnx.hikv, name)
     assert len(items) == nstore.n, f"Expected {nstore.n} items, got {len(items)}"
 
     # Delete from all permuted indices
@@ -602,7 +739,7 @@ def nstore_delete(txn, name: str, items: Tuple) -> None:
 @transactional
 def nstore_ask(txn, name: str, items: Tuple) -> bool:
     """Check if a tuple exists in the nstore."""
-    nstore = nstore_get(txn.cnx.hikv, name)
+    nstore = _nstore_get(txn.cnx.hikv, name)
     assert len(items) == nstore.n, f"Expected {nstore.n} items, got {len(items)}"
 
     # Check base index (subspace 0) with the original tuple
@@ -670,7 +807,7 @@ def nstore_query(
     txn, name: str, pattern: Tuple, *patterns: Tuple
 ) -> List[Dict[str, Any]]:
     """Query tuples matching pattern and optional additional where patterns."""
-    nstore = nstore_get(txn.cnx.hikv, name)
+    nstore = _nstore_get(txn.cnx.hikv, name)
     all_patterns = [pattern, *patterns]
 
     # Start with initial empty binding
@@ -741,7 +878,7 @@ def nstore_query(
 @transactional
 def nstore_count(txn, name: str, pattern: Tuple) -> int:
     """Count tuples matching pattern."""
-    nstore = nstore_get(txn.cnx.hikv, name)
+    nstore = _nstore_get(txn.cnx.hikv, name)
     assert len(pattern) == nstore.n, (
         f"Pattern length {len(pattern)} doesn't match nstore size {nstore.n}"
     )
@@ -760,7 +897,7 @@ def nstore_count(txn, name: str, pattern: Tuple) -> int:
 @transactional
 def nstore_bytes(txn, name: str, pattern: Tuple) -> int:
     """Sum the length of bytes in keys and values for tuples matching pattern."""
-    nstore = nstore_get(txn.cnx.hikv, name)
+    nstore = _nstore_get(txn.cnx.hikv, name)
     assert len(pattern) == nstore.n, (
         f"Pattern length {len(pattern)} doesn't match nstore size {nstore.n}"
     )
@@ -797,40 +934,53 @@ def _hikv_worker(hikv: Hikv) -> None:
     the shutdown sentinel sent by close().
     """
     cnx = _hikv_new_connection(hikv)
+    with _worker_connections_lock:
+        _worker_connections[threading.get_ident()] = cnx
 
-    while True:
-        task = hikv.worker_queue.get()
-        if task is None:
-            hikv.worker_queue.task_done()
-            break
-        task_id, func, args, kwargs, result_queue, readonly = task
-        try:
-            if not cnx.sqlite.in_transaction:
-                cnx.sqlite.execute("BEGIN")
+    try:
+        while True:
+            task = hikv.worker_queue.get()
+            if task is None:
+                hikv.worker_queue.task_done()
+                break
+            task_id, func, args, kwargs, result_queue, readonly = task
             try:
-                result = func(HikvTxn(cnx, readonly), *args, **kwargs)
-                cnx.sqlite.commit()
-            except BaseException as e:
+                if not cnx.sqlite.in_transaction:
+                    cnx.sqlite.execute("BEGIN")
                 try:
-                    cnx.sqlite.rollback()
+                    result = func(HikvTxn(cnx, readonly), *args, **kwargs)
+                    if inspect.iscoroutine(result):
+                        # async def function: run it to completion on this
+                        # worker thread in its own event loop, so all SQL
+                        # executes on the connection's own thread
+                        result = asyncio.run(result)
+                    cnx.sqlite.commit()
+                except BaseException as e:
+                    try:
+                        cnx.sqlite.rollback()
+                    except Exception:
+                        pass
+                    result = e
+                result_queue.put((task_id, result))
+            except BaseException as e:
+                # Last resort: never leave the caller waiting on result_queue
+                try:
+                    result_queue.put((task_id, e))
                 except Exception:
                     pass
-                result = e
-            result_queue.put((task_id, result))
-        except BaseException as e:
-            # Last resort: never leave the caller waiting on result_queue
-            try:
-                result_queue.put((task_id, e))
-            except Exception:
-                pass
-            try:
-                cnx.sqlite.close()
-            except Exception:
-                pass
-            cnx = _hikv_new_connection(hikv)
-        finally:
-            hikv.worker_queue.task_done()
-    cnx.sqlite.close()
+                try:
+                    cnx.sqlite.close()
+                except Exception:
+                    pass
+                cnx = _hikv_new_connection(hikv)
+                with _worker_connections_lock:
+                    _worker_connections[threading.get_ident()] = cnx
+            finally:
+                hikv.worker_queue.task_done()
+    finally:
+        with _worker_connections_lock:
+            _worker_connections.pop(threading.get_ident(), None)
+        cnx.sqlite.close()
 
 
 def _start_worker_threads(hikv: Hikv, num_threads: Optional[int] = None) -> None:
@@ -882,24 +1032,22 @@ def apply(
 
     Returns:
         The result of the function execution.
+
+    Raises:
+        ProgrammingError: If the instance was closed with close(). Calling
+            apply() reentrantly from inside a worker (i.e. from within
+            another apply() on the same instance) is allowed: the inner
+            call runs inline on the worker's connection inside the current
+            transaction, using a savepoint, and never commits on its own.
+
+    func may be a plain function or an ``async def`` function; async
+    functions are run to completion on the worker thread.
     """
-    # Start worker threads if not already running
-    _start_worker_threads(hikv)
-
-    # Acquire lock for write operations
-    if not readonly:
-        hikv.worker_lock.acquire()
-
+    handled, out = _apply_reentrant(hikv, func, args, kwargs, readonly)
+    if handled:
+        return cast(T, out)
+    task_id, result_queue, lock_held = _apply_submit(hikv, func, args, kwargs, readonly)
     try:
-        # Create a result queue for this specific call
-        result_queue = queue.Queue()
-
-        # Generate a unique task ID
-        task_id = id(result_queue)
-
-        # Put the task in the worker queue
-        hikv.worker_queue.put((task_id, func, args, kwargs, result_queue, readonly))
-
         # Wait for the result
         task_id_result, result = result_queue.get()
 
@@ -914,8 +1062,163 @@ def apply(
         return result
     finally:
         # Release lock for write operations
-        if not readonly:
+        if lock_held:
             hikv.worker_lock.release()
+
+
+def _apply_reentrant(
+    hikv: Hikv, func: Callable[..., T], args: Tuple, kwargs: Dict, readonly: bool
+) -> Tuple[bool, Optional[T]]:
+    """Run func inline if called from one of hikv's own worker threads.
+
+    Returns (handled, result). A reentrant call runs on the worker's own
+    connection inside the current transaction, using a savepoint, instead of
+    enqueueing a task that the busy worker could never run (deadlock).
+    """
+    with _worker_connections_lock:
+        worker_cnx = _worker_connections.get(threading.get_ident())
+    if worker_cnx is None or worker_cnx.hikv is not hikv:
+        return False, None
+    savepoint = "hikv_sp_%d" % next(_hikv_savepoint_ids)
+    worker_cnx.sqlite.execute("SAVEPOINT %s" % savepoint)
+    try:
+        out = func(HikvTxn(worker_cnx, readonly), *args, **kwargs)
+        if inspect.iscoroutine(out):
+            try:
+                asyncio.get_running_loop()
+            except RuntimeError:
+                # No event loop on this worker thread: drive the coroutine here
+                out = asyncio.run(out)
+            else:
+                raise ProgrammingError(
+                    "cannot run an async function from a synchronous apply() on "
+                    "a worker thread that already runs an event loop; use "
+                    "`await apply_async(...)` instead"
+                )
+    except BaseException:
+        worker_cnx.sqlite.execute("ROLLBACK TO %s" % savepoint)
+        worker_cnx.sqlite.execute("RELEASE %s" % savepoint)
+        raise
+    worker_cnx.sqlite.execute("RELEASE %s" % savepoint)
+    return True, out
+
+
+def _apply_submit(
+    hikv: Hikv, func: Callable[..., T], args: Tuple, kwargs: Dict, readonly: bool
+) -> Tuple[int, "queue.Queue", bool]:
+    """Check lifecycle, start workers if needed, serialize writes, enqueue the
+    task. Returns (task_id, result_queue, lock_held)."""
+    with _lifecycle_lock:
+        # A closed instance never accepts new tasks: enqueueing one after the
+        # shutdown sentinels would leave the caller waiting forever.
+        if id(hikv) in _closed_dbs:
+            raise ProgrammingError(
+                "this Hikv instance is closed; call new() to open the database again"
+            )
+        # Start worker threads if not already running
+        _start_worker_threads(hikv)
+
+        # Acquire lock for write operations
+        lock_held = False
+        if not readonly:
+            hikv.worker_lock.acquire()
+            lock_held = True
+        try:
+            # Create a result queue for this specific call
+            result_queue = queue.Queue()
+
+            # Generate a unique task ID
+            task_id = id(result_queue)
+
+            # Put the task in the worker queue
+            hikv.worker_queue.put(
+                (task_id, func, args, kwargs, result_queue, readonly)
+            )
+        except BaseException:
+            if lock_held:
+                hikv.worker_lock.release()
+            raise
+        return task_id, result_queue, lock_held
+
+
+@overload
+async def apply_async(
+    hikv: Hikv,
+    func: Callable[..., Awaitable[T]],
+    *args: Any,
+    readonly: bool = False,
+    **kwargs: Any,
+) -> T: ...
+
+
+@overload
+async def apply_async(
+    hikv: Hikv,
+    func: Callable[..., T],
+    *args: Any,
+    readonly: bool = False,
+    **kwargs: Any,
+) -> T: ...
+
+
+async def apply_async(
+    hikv: Hikv,
+    func: Callable[..., Any],
+    *args: Any,
+    readonly: bool = False,
+    **kwargs: Any,
+) -> Any:
+    """Async variant of apply(): run func atomically on a worker thread without
+    blocking the event loop.
+
+    func may be a plain function or an ``async def`` function (run to
+    completion on the worker thread); @transactional async functions work
+    inside it. All semantics of apply() hold: single transaction per call,
+    savepoint-only nesting, ProgrammingError on a closed instance, and
+    reentrant calls from a worker run inline on the worker's connection.
+
+    Args:
+        hikv: The Hikv configuration and state.
+        func: The function to execute. It receives a HikvTxn as first parameter.
+        *args: Arguments to pass to the function (after the transaction).
+        readonly: If True, skip the worker lock and mark the transaction
+            readonly (see apply()).
+        **kwargs: Keyword arguments to pass to the function.
+
+    Returns:
+        The result of the function execution.
+    """
+    # Reentrant call from one of this instance's worker threads (e.g. an
+    # `await apply_async(...)` inside a function running on a worker): run
+    # inline in the current transaction instead of enqueueing a task the busy
+    # worker could never run. This check must happen on the calling thread,
+    # before any delegation to the executor.
+    with _worker_connections_lock:
+        worker_cnx = _worker_connections.get(threading.get_ident())
+    if worker_cnx is not None and worker_cnx.hikv is hikv:
+        savepoint = "hikv_sp_%d" % next(_hikv_savepoint_ids)
+        worker_cnx.sqlite.execute("SAVEPOINT %s" % savepoint)
+        try:
+            if inspect.iscoroutinefunction(func):
+                out = await func(HikvTxn(worker_cnx, readonly), *args, **kwargs)
+            else:
+                out = func(HikvTxn(worker_cnx, readonly), *args, **kwargs)
+                if inspect.iscoroutine(out):
+                    out = await out
+        except BaseException:
+            worker_cnx.sqlite.execute("ROLLBACK TO %s" % savepoint)
+            worker_cnx.sqlite.execute("RELEASE %s" % savepoint)
+            raise
+        worker_cnx.sqlite.execute("RELEASE %s" % savepoint)
+        return out
+
+    # Non-reentrant: run the whole blocking apply() (locks, enqueue, wait,
+    # release) on one executor thread, so the event loop is never blocked.
+    # One executor thread per in-flight call keeps the lock ordering acyclic:
+    # executor threads only ever wait on workers, and workers never wait on
+    # executor threads.
+    result = await asyncio.to_thread(apply, hikv, func, *args, readonly=readonly, **kwargs)
+    return cast(T, result)
 
 
 @transactional
@@ -982,6 +1285,8 @@ def set(txn, key: _builtin_bytes, value: _builtin_bytes) -> None:
         value: Value to associate with the key
     """
     assert not txn.readonly, "set() is a write operation, not allowed in a readonly apply"
+    assert isinstance(key, _builtin_bytes), f"key must be bytes, got {type(key)}"
+    assert isinstance(value, _builtin_bytes), f"value must be bytes, got {type(value)}"
     cursor = txn.cnx.sqlite.cursor()
     cursor.execute(
         f"INSERT OR REPLACE INTO {txn.cnx.hikv.name} (key, value) VALUES (?, ?)",
@@ -1149,17 +1454,22 @@ def count(
 def close(hikv: Hikv) -> None:
     """Stop the worker threads of a Hikv instance and release its database file.
 
-    After close(), the file can be opened again with new(). close() is
-    terminal: do not use the instance afterwards.
+    After close(), the file can be opened again with a fresh new() instance.
+    close() is terminal and idempotent: apply() on a closed instance raises
+    ProgrammingError instead of resurrecting worker threads.
     """
-    real = None if hikv.db_path == ":memory:" else os.path.realpath(hikv.db_path)
-    if real is not None:
+    with _lifecycle_lock:
+        if id(hikv) in _closed_dbs:
+            return
+        _closed_dbs[id(hikv)] = hikv
+        real = os.path.realpath(hikv.db_path)
         with _open_dbs_lock:
             if _open_dbs.get(real) is hikv:
                 del _open_dbs[real]
-    # Shutdown sentinel, one per worker; queued after any pending tasks
-    for _ in hikv.worker_threads:
-        hikv.worker_queue.put(None)
+        # Shutdown sentinel, one per worker; queued after any pending tasks.
+        # The lifecycle lock guarantees no task can be enqueued after these.
+        for _ in hikv.worker_threads:
+            hikv.worker_queue.put(None)
     for thread in hikv.worker_threads:
         thread.join(timeout=5)
     hikv.worker_threads.clear()
@@ -1186,10 +1496,16 @@ def new(
         A Hikv namedtuple with configuration and state.
 
     Raises:
-        ProgrammingError: If pool_size is less than 1, or another Hikv
-            instance already has this database file open.
-        ValueError: If name is not a valid identifier.
+        ProgrammingError: If db_path is ":memory:" (not supported), if
+            pool_size is less than 1, if name is not a valid non-keyword
+            identifier, or if another Hikv instance already has this database
+            file open.
     """
+    if db_path == ":memory:":
+        raise ProgrammingError(
+            "in-memory databases are not supported: each pooled connection "
+            "would get its own private database; use a file path instead"
+        )
     # Calculate default pool size if not provided
     if pool_size is None:
         pool_size = pool_size_default()
@@ -1197,18 +1513,19 @@ def new(
         raise ProgrammingError(
             f"pool_size must be a positive integer, got {pool_size}"
         )
-    if not name.isidentifier():
-        raise ValueError(f"table name must be a valid identifier, got {name!r}")
+    if not name.isidentifier() or name.upper() in _SQLITE_KEYWORDS:
+        raise ProgrammingError(
+            f"table name must be a valid non-keyword identifier, got {name!r}"
+        )
 
     # Register the database file so no second instance can open it
-    real = None if db_path == ":memory:" else os.path.realpath(db_path)
-    if real is not None:
-        with _open_dbs_lock:
-            if real in _open_dbs:
-                raise ProgrammingError(
-                    f"another Hikv instance is already open on {db_path!r}; "
-                    "call close() on it first"
-                )
+    real = os.path.realpath(db_path)
+    with _open_dbs_lock:
+        if real in _open_dbs:
+            raise ProgrammingError(
+                f"another Hikv instance is already open on {db_path!r}; "
+                "call close() on it first"
+            )
 
     # Create the Hikv instance
     hikv = Hikv(
@@ -1221,9 +1538,8 @@ def new(
         name=name,
     )
 
-    if real is not None:
-        with _open_dbs_lock:
-            _open_dbs[real] = hikv
+    with _open_dbs_lock:
+        _open_dbs[real] = hikv
 
     try:
         # Initialize the table with key and value BLOB fields
@@ -1242,9 +1558,8 @@ def new(
         cnx.commit()
         cnx.close()
     except BaseException:
-        if real is not None:
-            with _open_dbs_lock:
-                _open_dbs.pop(real, None)
+        with _open_dbs_lock:
+            _open_dbs.pop(real, None)
         raise
 
     return hikv

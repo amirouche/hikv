@@ -28,19 +28,42 @@ the [Beyond Babel](https://github.com/amirouche/bb.py) (`bb.py`) project.
   is respected while reads stay concurrent. Only one `Hikv` instance may
   have a database file open at a time (`new()` raises `ProgrammingError`
   otherwise); call `hikv.close(db)` to stop workers and release the file.
-  `hikv.apply(db, fn, readonly=True)` runs a read-only apply that skips the
-  write lock; write operations (`set`/`delete`) assert against it in debug mode
-  (asserts are compiled out under `python -O`).
+  `close()` is terminal: `apply()` on a closed instance raises
+  `ProgrammingError` (open the file again with a fresh `new()`). `:memory:`
+  databases are not supported for the same reason — each pooled connection
+  would get its own private database. `hikv.apply(db, fn, readonly=True)`
+  runs a read-only apply that skips the write lock; write operations
+  (`set`/`delete`) assert against it in debug mode (asserts are compiled out
+  under `python -O`). `set()` also asserts that keys and values are `bytes`.
+  Calling `apply()` reentrantly from inside another `apply()` on the same
+  instance runs inline in the current transaction via a savepoint — it never
+  deadlocks and never commits on its own.
 - **NStore** — n-tuple stores (`hikv.nstore`) that auto-materialize every
   permutation as an index, so pattern queries with `Variable` in any position
-  are a single prefix range scan.
+  are a single prefix range scan. Index generation is exponential in `n`;
+  `nstore_indices(n)` warns for `n > 8`.
 - **BBH** — first-class 32-byte content-addressed hash type
   (Beyond Babel Hash), tying storage to bb.py's hash-of-logic identity.
+  `BBH` accepts 32 bytes or a 64-char hex string and normalizes both to a
+  lowercase hex string at construction, so the two forms compare equal and
+  encode/decode roundtrips are identity.
 - **Transactional API** — `hikv.apply(db, fn)` runs `fn` in a single
   transaction on a pooled connection: one commit on success, full rollback on
-  error. Nested `@hikv.transactional` calls only use savepoints, so inner
-  operations never commit on their own. The nstore registry is in-memory only:
-  the schema travels with the code, not the database file.
+  error. `hikv.apply_async(db, fn)` is the `async def` variant with identical
+  semantics that never blocks the event loop, and `fn` itself may be an
+  `async def` function (run to completion on the worker thread).
+  `@hikv.transactional` wraps `async def` functions too, with the same
+  semantics: nested calls only use savepoints, so inner operations never
+  commit on their own; passing a raw `HikvCnx` (e.g. `txn.cnx`)
+  mid-transaction raises `ProgrammingError` instead of silently skipping the
+  savepoint. The nstore registry is in-memory only: the schema travels with
+  the code, not the database file.
+- **Async support** — two equivalent ways to use hikv from `asyncio` code:
+  `hikv.apply_async(db, fn)` (an `async def` variant of `apply()` with
+  identical transactional semantics that never blocks the event loop), and
+  plain `@hikv.transactional` on `async def` functions, which keeps the same
+  commit/rollback/savepoint semantics. The `fn` passed to `apply_async` may
+  itself be `async def` — it is run to completion on the worker thread.
 
 ## Install
 
@@ -78,6 +101,21 @@ hikv.apply(db, lambda cnx: hikv.set(cnx, b"k1", b"v1"))
 hikv.apply(db, lambda cnx: hikv.set(cnx, b"k2", b"v2"))
 rows = hikv.apply(db, lambda cnx: hikv.query(cnx, b"k1", b"k3"))
 print(rows)  # [(b'k1', b'v1'), (b'k2', b'v2')]
+
+# async: apply_async never blocks the event loop; @transactional works on
+# async def functions with the same savepoint semantics
+import asyncio
+
+@hikv.transactional
+async def put_and_get(cnx, key, value):
+    hikv.set(cnx, key, value)
+    await asyncio.sleep(0)  # async work is fine inside the transaction
+    return hikv.query(cnx, key)
+
+async def main():
+    print(await hikv.apply_async(db, put_and_get, b"k", b"v"))  # b'v'
+
+asyncio.run(main())
 ```
 
 ## API overview
@@ -86,10 +124,11 @@ print(rows)  # [(b'k1', b'v1'), (b'k2', b'v2')]
 |---|---|
 | `new(db_path, pool_size, name)` | create a store with an initialized table |
 | `apply(db, fn, readonly=False)` | run `fn(cnx)` on a pooled connection |
+| `apply_async(db, fn, readonly=False)` | async variant: same semantics, never blocks the event loop; `fn` may be `async def` |
 | `set` / `query` / `delete` / `count` / `bytes` | key-value operations (transactional) |
 | `bytes_write` / `bytes_read` / `bytes_next` | order-preserving encoding |
 | `nstore` / `nstore_add` / `nstore_ask` / `nstore_query` / `nstore_delete` / `nstore_count` / `nstore_bytes` | n-tuple stores |
-| `transactional` | decorator: commit on success, rollback on error |
+| `transactional` | decorator: commit on success, rollback on error; wraps `async def` functions too |
 | `BBH` / `Variable` / `NStore` / `Hikv` / `HikvCnx` / `HikvTxn` | core types |
 
 ## Development
