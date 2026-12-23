@@ -13,13 +13,30 @@ import struct
 import threading
 import uuid
 from collections import namedtuple
+from functools import lru_cache, wraps
 from typing import Any, Callable, Dict, List, Optional, Tuple, TypeVar
 
 # Type variable for function return types
 T = TypeVar("T")
 
-# Store builtin bytes to avoid naming conflicts
+# Store builtin bytes and set to avoid naming conflicts
 _builtin_bytes = bytes
+_builtin_set = set
+
+
+class HikvException(Exception):
+    """Base class for all hikv errors."""
+
+
+class ProgrammingError(HikvException):
+    """Raised for invalid hikv usage, e.g. pool_size < 1 or a second instance
+    on an already-open database file."""
+
+
+# Live Hikv instances by resolved database path: only one instance may have
+# a given database file open at a time, so the worker lock is authoritative
+_open_dbs: Dict[str, "Hikv"] = {}
+_open_dbs_lock = threading.Lock()
 
 # Default constants
 DEFAULT_DB_PATH = "hikv.db"
@@ -41,17 +58,30 @@ _HIKV_BYTE_NULL = 0x00
 _HIKV_BYTE_BYTES = 0x01
 _HIKV_BYTE_STRING = 0x02
 _HIKV_BYTE_NESTED = 0x03
-_HIKV_BYTE_INT_ZERO = 0x04
-_HIKV_BYTE_INT_POS = 0x05
-_HIKV_BYTE_INT_NEG = 0x06
+# Numeric and boolean markers are ordered so that, within each type,
+# byte-wise order matches value order: negatives < zero < positives,
+# floats after ints, False before True. Types are ordered by marker byte;
+# bools are a separate type from ints and never interleave with them.
+_HIKV_BYTE_INT_NEG = 0x04
+_HIKV_BYTE_INT_ZERO = 0x05
+_HIKV_BYTE_INT_POS = 0x06
 _HIKV_BYTE_FLOAT = 0x07
-_HIKV_BYTE_TRUE = 0x08
-_HIKV_BYTE_FALSE = 0x09
+_HIKV_BYTE_FALSE = 0x08
+_HIKV_BYTE_TRUE = 0x09
 _HIKV_BYTE_UUID = 0x0A
 _HIKV_BYTE_BBH = 0x0B
 
+
 # BBH (Beyond Babel Hash) type for content-addressed references
-BBH = namedtuple("BBH", ["value"])
+class BBH(namedtuple("BBH", ["value"])):
+    """32-byte content-addressed hash. Hex strings are normalized to lowercase."""
+
+    __slots__ = ()
+
+    def __new__(cls, value):
+        if isinstance(value, str):
+            value = value.lower()
+        return super().__new__(cls, value)
 
 # Variable type for pattern matching
 Variable = namedtuple("Variable", ["name"])
@@ -80,12 +110,18 @@ def _bytes_write_one(value: Any, nested: bool = False) -> bytes:
             + value.encode("utf-8").replace(b"\x00", b"\x00\xff")
             + b"\x00"
         )
-    elif value == 0:
-        return _builtin_bytes([_HIKV_BYTE_INT_ZERO])
     elif isinstance(value, int):
-        if value > 0:
+        # bool is handled above, so this is a plain int; floats (including
+        # 0.0) must reach the float branch below to keep their type
+        if value == 0:
+            return _builtin_bytes([_HIKV_BYTE_INT_ZERO])
+        elif value > 0:
+            if value > 0xFFFFFFFFFFFFFFFF:
+                raise ValueError(f"integer too large to encode: {value}")
             return _builtin_bytes([_HIKV_BYTE_INT_POS]) + struct.pack(">Q", value)
         else:
+            if value < -(0xFFFFFFFFFFFFFFFF):
+                raise ValueError(f"integer too small to encode: {value}")
             return _builtin_bytes([_HIKV_BYTE_INT_NEG]) + struct.pack(
                 ">Q", (1 << 64) - 1 + value
             )
@@ -214,9 +250,14 @@ def bytes_read(data: bytes) -> Tuple:
 
 
 def bytes_next(data: _builtin_bytes) -> Optional[_builtin_bytes]:
-    """Compute next byte sequence for exclusive upper bound in range queries."""
+    """Compute next byte sequence for exclusive upper bound in range queries.
+
+    Returns the smallest byte string greater than every string with prefix
+    ``data``, or None when no such string exists (empty input, or all 0xFF).
+    """
     if not data:
-        return _builtin_bytes([0x00])
+        # The empty prefix matches every byte string; no finite successor
+        return None
 
     # Find rightmost byte that's not 0xFF
     for i in range(len(data) - 1, -1, -1):
@@ -238,26 +279,54 @@ Hikv = namedtuple(
         "worker_threads",
         "worker_lock",
         "subspace",
+        "name",
     ],
+    defaults=["kv_store"],
 )
 
 # Connection and transaction types
 HikvCnx = namedtuple("HikvCnx", ["hikv", "sqlite"])
-HikvTxn = namedtuple("HikvTxn", ["cnx"])
+
+
+class HikvTxn(namedtuple("HikvTxn", ["cnx", "readonly"])):
+    """A transaction handle.
+
+    ``readonly`` is True when the transaction was opened by
+    ``apply(..., readonly=True)``; write operations assert against it
+    (asserts are compiled out under ``python -O``).
+
+    Exposes the underlying connection's attributes so it can be used
+    interchangeably with HikvCnx by user functions.
+    """
+
+    __slots__ = ()
+
+    def __new__(cls, cnx, readonly=False):
+        return super().__new__(cls, cnx, readonly)
+
+    @property
+    def hikv(self):
+        return self.cnx.hikv
+
+    @property
+    def sqlite(self):
+        return self.cnx.sqlite
+
+
+_hikv_savepoint_ids = itertools.count()
 
 
 def transactional(func):
     """Decorator that provides transactional behavior for database operations.
 
-    This decorator wraps a function to provide automatic transaction management.
-    It handles commit/rollback behavior and connection cleanup based on whether
-    the function executes successfully or raises an exception.
-
-    The decorator supports three modes of operation:
-    1. When called with a HikvCnx: Creates a transaction, executes the function,
-       commits on success, rolls back on failure, and closes the connection.
-    2. When called with a HikvTxn: Passes through to the function directly
-       (for nested transactional calls).
+    The decorator supports two modes of operation:
+    1. When called with a HikvCnx: begins a transaction if none is active,
+       executes the function, then commits on success or rolls back on
+       failure. Nested transactional calls never commit on their own.
+    2. When called with a HikvTxn: nests inside the surrounding transaction
+       using a SAVEPOINT. On success the savepoint is released (no commit);
+       on failure the savepoint is rolled back, undoing this call's writes
+       without aborting the outer transaction.
     3. When called with unsupported types: Raises NotImplementedError.
 
     Args:
@@ -265,29 +334,39 @@ def transactional(func):
 
     Returns:
         A wrapped function that provides transactional behavior.
-
-    Behavior:
-        - On success: Commits the transaction and returns the function result
-        - On exception: Rolls back the transaction and re-raises the exception
-        - Always: Closes the database connection in a finally block
     """
 
+    @wraps(func)
     def wrapper(something, *args, **kwargs):
         if isinstance(something, HikvCnx):
             cnx = something
-            txn = HikvTxn(cnx)
+            outer = not cnx.sqlite.in_transaction
+            if outer:
+                cnx.sqlite.execute("BEGIN")
             try:
-                out = func(txn, *args, **kwargs)
-                # Commit if no exception occurred
-                cnx.sqlite.commit()
-            except Exception:
-                # Rollback if an exception occurred
-                cnx.sqlite.rollback()
+                out = func(HikvTxn(cnx), *args, **kwargs)
+                if outer:
+                    cnx.sqlite.commit()
+            except BaseException:
+                if outer:
+                    try:
+                        cnx.sqlite.rollback()
+                    except Exception:
+                        pass
                 raise
-            else:
-                return out
+            return out
         elif isinstance(something, HikvTxn):
-            return func(something, *args, **kwargs)
+            cnx = something.cnx
+            savepoint = "hikv_sp_%d" % next(_hikv_savepoint_ids)
+            cnx.sqlite.execute("SAVEPOINT %s" % savepoint)
+            try:
+                out = func(something, *args, **kwargs)
+            except BaseException:
+                cnx.sqlite.execute("ROLLBACK TO %s" % savepoint)
+                cnx.sqlite.execute("RELEASE %s" % savepoint)
+                raise
+            cnx.sqlite.execute("RELEASE %s" % savepoint)
+            return out
         else:
             msg = "transactional does not support unexpected: {}".format(
                 type(something)
@@ -329,36 +408,12 @@ def _nstore_indices_verify_coverage(indices: List[List[int]], n: int) -> bool:
     return True
 
 
-def nstore_indices(n: int) -> List[List[int]]:
-    """Compute minimal set of permutation indices for n-tuple store.
-
-    This function implements an algorithm based on Dilworth's theorem to determine
-    the minimal number of permutation indices needed to enable efficient single-hop
-    queries for any query pattern in an n-tuple store.
-
-    Mathematical Foundation:
-        - Based on covering the boolean lattice by the minimal number of maximal chains
-        - By Dilworth's theorem, this minimal number equals the cardinality of the maximal
-          antichain in the boolean lattice, which is the central binomial coefficient C(n, n//2)
-        - For n=3: C(3,1) = 3 indices needed
-        - For n=4: C(4,2) = 6 indices needed
-        - For n=5: C(5,2) = 10 indices needed
-
-    Args:
-        n: Number of elements in tuples
-
-    Returns:
-        List of exactly C(n, n//2) index permutations in lexicographic order
-
-    Examples:
-        >>> nstore_indices(3)  # C(3, 1) = 3 indices
-        [[0, 1, 2], [1, 2, 0], [2, 0, 1]]
-        >>> nstore_indices(4)  # C(4, 2) = 6 indices
-        [[0, 1, 2, 3], [1, 2, 3, 0], [2, 0, 3, 1], [3, 0, 1, 2], [3, 1, 2, 0], [3, 2, 0, 1]]
-    """
+@lru_cache(maxsize=None)
+def _nstore_indices_cached(n: int) -> Tuple[Tuple[int, ...], ...]:
+    """Compute the permutation indices for n, cached at runtime."""
     tab = list(range(n))
     cx = list(itertools.combinations(tab, n // 2))
-    out = []
+    out: List[List[int]] = []
 
     for combo in cx:
         L = [(i, i in combo) for i in tab]
@@ -388,7 +443,38 @@ def nstore_indices(n: int) -> List[List[int]]:
         "Generated indices do not cover all combinations"
     )
 
-    return out
+    return tuple(tuple(index) for index in out)
+
+
+def nstore_indices(n: int) -> List[List[int]]:
+    """Compute minimal set of permutation indices for n-tuple store.
+
+    This function implements an algorithm based on Dilworth's theorem to determine
+    the minimal number of permutation indices needed to enable efficient single-hop
+    queries for any query pattern in an n-tuple store.
+
+    Mathematical Foundation:
+        - Based on covering the boolean lattice by the minimal number of maximal chains
+        - By Dilworth's theorem, this minimal number equals the cardinality of the maximal
+          antichain in the boolean lattice, which is the central binomial coefficient C(n, n//2)
+        - For n=3: C(3,1) = 3 indices needed
+        - For n=4: C(4,2) = 6 indices needed
+        - For n=5: C(5,2) = 10 indices needed
+
+    Args:
+        n: Number of elements in tuples
+
+    Returns:
+        List of exactly C(n, n//2) index permutations in lexicographic order,
+        computed once per n and cached at runtime
+
+    Examples:
+        >>> nstore_indices(3)  # C(3, 1) = 3 indices
+        [[0, 1, 2], [1, 2, 0], [2, 0, 1]]
+        >>> nstore_indices(4)  # C(4, 2) = 6 indices
+        [[0, 1, 2, 3], [1, 2, 3, 0], [2, 0, 3, 1], [3, 0, 1, 2], [3, 1, 2, 0], [3, 2, 0, 1]]
+    """
+    return [list(index) for index in _nstore_indices_cached(n)]
 
 
 # NStore functions
@@ -436,6 +522,11 @@ def nstore(hikv: Hikv, name: str, n: int) -> NStore:
     This is a convenience function that creates an NStore with a prefix of (name,)
     and automatically registers it in the Hikv subspace.
 
+    The registry is intentionally in-memory only: the nstore schema travels
+    with the code, not the database file. Re-registering the same name with a
+    different configuration raises ValueError; re-registering the identical
+    configuration is a no-op.
+
     Args:
         hikv: Hikv instance
         name: Unique name for this nstore instance (used as prefix)
@@ -445,6 +536,11 @@ def nstore(hikv: Hikv, name: str, n: int) -> NStore:
         NStore instance with the specified configuration
     """
     prefix = (name,)
+    existing = hikv.subspace.get(name)
+    if existing is not None and (existing.prefix != prefix or existing.n != n):
+        raise ValueError(
+            f"nstore {name!r} is already registered with a different configuration"
+        )
     nstore_instance = nstore_new(name, prefix, n)
     _nstore_register(hikv, name, nstore_instance)
     return nstore_instance
@@ -599,20 +695,27 @@ def nstore_query(
             prefix_items = _nstore_pattern_to_prefix(bound_pattern, index)
             key_start = bytes_write(nstore.prefix + (subspace,) + prefix_items)
             key_end = bytes_next(key_start)
-            if key_end is None:
-                # All bytes are 0xFF, use next longer sequence
-                key_end = key_start + b"\x00"
 
-            # Range scan
-            results = query(txn, key_start, key_end)
-            results = [(row[0], row[1]) for row in results]
+            # Range scan (unbounded above when no successor exists)
+            if key_end is None:
+                cursor = txn.cnx.sqlite.execute(
+                    f"SELECT key, value FROM {txn.cnx.hikv.name}"
+                    " WHERE key >= ? ORDER BY key ASC",
+                    (key_start,),
+                )
+                results = [(row[0], row[1]) for row in cursor]
+            else:
+                results = query(txn, key_start, key_end)
 
             for key, _ in results:
                 # Decode key
                 unpacked = bytes_read(key)
 
-                # Extract tuple (skip prefix + subspace)
+                # Extract tuple (skip prefix + subspace); skip foreign keys
+                # that share the byte prefix but are not n-tuples
                 permuted_tuple = unpacked[len(nstore.prefix) + 1 :]
+                if len(permuted_tuple) != nstore.n:
+                    continue
 
                 # Reverse permutation
                 original_tuple = _nstore_unpermute(permuted_tuple, index)
@@ -623,7 +726,16 @@ def nstore_query(
 
         bindings = new_bindings
 
-    return bindings
+    # Multiple patterns can produce the same binding via different paths;
+    # return each distinct binding once, preserving order
+    seen = _builtin_set()
+    out = []
+    for binding in bindings:
+        marker = tuple(sorted(binding.items()))
+        if marker not in seen:
+            seen.add(marker)
+            out.append(binding)
+    return out
 
 
 @transactional
@@ -637,13 +749,10 @@ def nstore_count(txn, name: str, pattern: Tuple) -> int:
     # Find matching index
     index, subspace = _nstore_pattern_to_index(pattern, nstore.indices)
 
-    # Build prefix for range query
+    # Build prefix for range query (key_end None means unbounded above)
     prefix_items = _nstore_pattern_to_prefix(pattern, index)
     key_start = bytes_write(nstore.prefix + (subspace,) + prefix_items)
     key_end = bytes_next(key_start)
-    if key_end is None:
-        # All bytes are 0xFF, use next longer sequence
-        key_end = key_start + b"\x00"
 
     return count(txn, key_start, key_end)
 
@@ -659,50 +768,69 @@ def nstore_bytes(txn, name: str, pattern: Tuple) -> int:
     # Find matching index
     index, subspace = _nstore_pattern_to_index(pattern, nstore.indices)
 
-    # Build prefix for range query
+    # Build prefix for range query (key_end None means unbounded above)
     prefix_items = _nstore_pattern_to_prefix(pattern, index)
     key_start = bytes_write(nstore.prefix + (subspace,) + prefix_items)
     key_end = bytes_next(key_start)
-    if key_end is None:
-        # All bytes are 0xFF, use next longer sequence
-        key_end = key_start + b"\x00"
 
     return bytes(txn, key_start, key_end)
+
+
+def _hikv_new_connection(hikv: Hikv) -> HikvCnx:
+    """Open a new SQLite connection in WAL mode."""
+    sqlite = sqlite3.connect(hikv.db_path, check_same_thread=False)
+    _cur = sqlite.execute("PRAGMA journal_mode=WAL")
+    _cur.fetchall()
+    _cur.close()
+    return HikvCnx(hikv, sqlite)
 
 
 def _hikv_worker(hikv: Hikv) -> None:
     """
     Worker thread that processes database operations.
-    """
-    # TODO: implement clean exit shutdown
 
-    # Create a new connection for this operation
-    cnx = sqlite3.connect(hikv.db_path, check_same_thread=False)
-    _cur = cnx.execute("PRAGMA journal_mode=WAL")
-    _cur.fetchall()
-    _cur.close()
-    cnx = HikvCnx(hikv, cnx)
+    Each task runs in a single transaction: the worker begins a transaction,
+    passes a HikvTxn to the function (so nested @transactional calls only use
+    savepoints and never commit on their own), then commits on success or rolls
+    back on any exception. A result is always delivered to the caller, even
+    for BaseException, so apply() never hangs on a dead worker. A None task is
+    the shutdown sentinel sent by close().
+    """
+    cnx = _hikv_new_connection(hikv)
 
     while True:
-        try:
-            # Get task from queue
-            task_id, func, args, kwargs, result_queue = hikv.worker_queue.get()
-            try:
-                result = func(cnx, *args, **kwargs)
-                result_queue.put((task_id, result))
-            except Exception as e:
-                result_queue.put((task_id, e))
-            finally:
-                hikv.worker_queue.task_done()
-        except Exception:
-            # If any error occurs, continue processing
+        task = hikv.worker_queue.get()
+        if task is None:
             hikv.worker_queue.task_done()
-            cnx.sqlite.close()
-            cnx = sqlite3.connect(hikv.db_path, check_same_thread=False)
-            _cur = cnx.execute("PRAGMA journal_mode=WAL")
-            _cur.fetchall()
-            _cur.close()
-            cnx = HikvCnx(hikv, cnx)
+            break
+        task_id, func, args, kwargs, result_queue, readonly = task
+        try:
+            if not cnx.sqlite.in_transaction:
+                cnx.sqlite.execute("BEGIN")
+            try:
+                result = func(HikvTxn(cnx, readonly), *args, **kwargs)
+                cnx.sqlite.commit()
+            except BaseException as e:
+                try:
+                    cnx.sqlite.rollback()
+                except Exception:
+                    pass
+                result = e
+            result_queue.put((task_id, result))
+        except BaseException as e:
+            # Last resort: never leave the caller waiting on result_queue
+            try:
+                result_queue.put((task_id, e))
+            except Exception:
+                pass
+            try:
+                cnx.sqlite.close()
+            except Exception:
+                pass
+            cnx = _hikv_new_connection(hikv)
+        finally:
+            hikv.worker_queue.task_done()
+    cnx.sqlite.close()
 
 
 def _start_worker_threads(hikv: Hikv, num_threads: Optional[int] = None) -> None:
@@ -710,6 +838,10 @@ def _start_worker_threads(hikv: Hikv, num_threads: Optional[int] = None) -> None
     Start worker threads for processing database operations.
     """
     num_threads = num_threads if num_threads is not None else hikv.pool_size
+    if num_threads < 1:
+        raise ProgrammingError(
+            f"pool_size must be a positive integer, got {num_threads}"
+        )
 
     with hikv.worker_lock:
         # Don't start more threads than needed
@@ -733,13 +865,19 @@ def apply(
     **kwargs: Any,
 ) -> T:
     """
-    Execute a function within the hikv thread.
+    Execute a function atomically within a worker thread.
+
+    The function runs in a single transaction: it is committed once on
+    success and rolled back entirely on error. Nested @transactional
+    operations only use savepoints and never commit on their own.
 
     Args:
         hikv: The Hikv configuration and state.
-        func: The function to execute. It should accept a connection as the first parameter.
-        *args: Arguments to pass to the function (after the connection).
-        readonly: If False, acquire the worker lock for write operations.
+        func: The function to execute. It receives a HikvTxn as first parameter.
+        *args: Arguments to pass to the function (after the transaction).
+        readonly: If True, skip the worker lock and mark the transaction
+            readonly: write operations (set/delete) assert against it in
+            debug mode (asserts are compiled out under python -O).
         **kwargs: Keyword arguments to pass to the function.
 
     Returns:
@@ -760,7 +898,7 @@ def apply(
         task_id = id(result_queue)
 
         # Put the task in the worker queue
-        hikv.worker_queue.put((task_id, func, args, kwargs, result_queue))
+        hikv.worker_queue.put((task_id, func, args, kwargs, result_queue, readonly))
 
         # Wait for the result
         task_id_result, result = result_queue.get()
@@ -770,7 +908,7 @@ def apply(
             raise RuntimeError("Received result for wrong task")
 
         # Handle exceptions
-        if isinstance(result, Exception):
+        if isinstance(result, BaseException):
             raise result
 
         return result
@@ -804,7 +942,7 @@ def query(
     if other is None:
         # Single key lookup
         cursor = txn.cnx.sqlite.execute(
-            "SELECT value FROM kv_store WHERE key = ?", (key,)
+            f"SELECT value FROM {txn.cnx.hikv.name} WHERE key = ?", (key,)
         )
         result = cursor.fetchone()
         cursor.close()
@@ -813,24 +951,24 @@ def query(
         # Range query inspired by storage_db_query
         if key <= other:
             # Forward scan: key <= k < other
-            query = "SELECT key, value FROM kv_store WHERE key >= ? AND key < ? ORDER BY key ASC"
+            hiquery = f"SELECT key, value FROM {txn.cnx.hikv.name} WHERE key >= ? AND key < ? ORDER BY key ASC"
             params: List[Any] = [key, other]
         else:
             # Reverse scan: other <= k < key, descending order
-            query = "SELECT key, value FROM kv_store WHERE key >= ? AND key < ? ORDER BY key DESC"
+            hiquery = f"SELECT key, value FROM {txn.cnx.hikv.name} WHERE key >= ? AND key < ? ORDER BY key DESC"
             params: List[Any] = [other, key]
 
         if limit is not None:
-            query += " LIMIT ?"
+            hiquery += " LIMIT ?"
             params.append(limit)
             if offset > 0:
-                query += " OFFSET ?"
+                hiquery += " OFFSET ?"
                 params.append(offset)
         elif offset > 0:
-            query += " LIMIT -1 OFFSET ?"
+            hiquery += " LIMIT -1 OFFSET ?"
             params.append(offset)
 
-        cursor = txn.cnx.sqlite.execute(query, params)
+        cursor = txn.cnx.sqlite.execute(hiquery, params)
         return [(row[0], row[1]) for row in cursor]
 
 
@@ -843,9 +981,11 @@ def set(txn, key: _builtin_bytes, value: _builtin_bytes) -> None:
         key: Key to set
         value: Value to associate with the key
     """
+    assert not txn.readonly, "set() is a write operation, not allowed in a readonly apply"
     cursor = txn.cnx.sqlite.cursor()
     cursor.execute(
-        "INSERT OR REPLACE INTO kv_store (key, value) VALUES (?, ?)", (key, value)
+        f"INSERT OR REPLACE INTO {txn.cnx.hikv.name} (key, value) VALUES (?, ?)",
+        (key, value),
     )
     cursor.close()
 
@@ -855,57 +995,36 @@ def delete(
     txn,
     key: _builtin_bytes,
     other: Optional[_builtin_bytes] = None,
-    offset: int = 0,
-    limit: Optional[int] = None,
 ) -> int:
     """Delete key-value pairs from the database.
 
     Args:
         conn: SQLite connection
-        key: Start key (inclusive if forward, exclusive if reverse)
-        other: Optional end key for range delete
-        offset: Number of results to skip
-        limit: Maximum results to delete
+        key: Key to delete (inclusive)
+        other: Optional end key (exclusive) for range delete
 
     Returns:
         Number of rows deleted
 
     Behavior:
-        - If other is None: delete single key
-        - If other is not None: delete range [key, other)
-        - If key <= other: forward scan [key, other) in ascending order
-        - If key > other: reverse scan [other, key) in descending order
+        - If other is None: delete the single key
+        - If other is not None: delete [min(key, other), max(key, other))
     """
+    assert not txn.readonly, "delete() is a write operation, not allowed in a readonly apply"
     if other is None:
         # Single key delete
         cursor = txn.cnx.sqlite.cursor()
-        cursor.execute("DELETE FROM kv_store WHERE key = ?", (key,))
+        cursor.execute(f"DELETE FROM {txn.cnx.hikv.name} WHERE key = ?", (key,))
         rowcount = cursor.rowcount
         cursor.close()
         return rowcount
     else:
-        # Range delete
-        if key <= other:
-            # Forward scan: key <= k < other
-            base_query = "DELETE FROM kv_store WHERE key >= ? AND key < ?"
-            params: List[Any] = [key, other]
-        else:
-            # Reverse scan: other <= k < key
-            base_query = "DELETE FROM kv_store WHERE key >= ? AND key < ?"
-            params: List[Any] = [other, key]
-
-        if limit is not None:
-            base_query += " LIMIT ?"
-            params.append(limit)
-            if offset > 0:
-                base_query += " OFFSET ?"
-                params.append(offset)
-        elif offset > 0:
-            base_query += " LIMIT -1 OFFSET ?"
-            params.append(offset)
-
+        # Range delete: [min(key, other), max(key, other))
+        lo, hi = (key, other) if key <= other else (other, key)
         cursor = txn.cnx.sqlite.cursor()
-        cursor.execute(base_query, params)
+        cursor.execute(
+            f"DELETE FROM {txn.cnx.hikv.name} WHERE key >= ? AND key < ?", (lo, hi)
+        )
         rowcount = cursor.rowcount
         cursor.close()
         return rowcount
@@ -915,7 +1034,7 @@ def delete(
 def bytes(
     txn,
     key: _builtin_bytes,
-    other: _builtin_bytes,
+    other: Optional[_builtin_bytes] = None,
     offset: int = 0,
     limit: Optional[int] = None,
 ) -> int:
@@ -923,8 +1042,8 @@ def bytes(
 
     Args:
         conn: SQLite connection
-        key: Start key (inclusive if forward, exclusive if reverse)
-        other: End key (exclusive if forward, inclusive if reverse)
+        key: Start key (inclusive)
+        other: End key (exclusive), or None to scan to the end of the keyspace
         offset: Number of results to skip
         limit: Maximum results to consider
 
@@ -932,16 +1051,20 @@ def bytes(
         Total bytes (key lengths + value lengths)
 
     Behavior:
-        - If key <= other: forward scan [key, other) in ascending order
-        - If key > other: reverse scan [other, key) in descending order
+        - Scans [min(key, other), max(key, other)) in both directions
+        - If other is None: scans [key, +inf) in ascending order
     """
-    if key <= other:
+    if other is None:
+        # Unbounded scan: key <= k
+        base_query = f"SELECT key, value FROM {txn.cnx.hikv.name} WHERE key >= ? ORDER BY key ASC"
+        params: List[Any] = [key]
+    elif key <= other:
         # Forward scan: key <= k < other
-        base_query = "SELECT key, value FROM kv_store WHERE key >= ? AND key < ? ORDER BY key ASC"
+        base_query = f"SELECT key, value FROM {txn.cnx.hikv.name} WHERE key >= ? AND key < ? ORDER BY key ASC"
         params: List[Any] = [key, other]
     else:
         # Reverse scan: other <= k < key, descending order
-        base_query = "SELECT key, value FROM kv_store WHERE key >= ? AND key < ? ORDER BY key DESC"
+        base_query = f"SELECT key, value FROM {txn.cnx.hikv.name} WHERE key >= ? AND key < ? ORDER BY key DESC"
         params: List[Any] = [other, key]
 
     if limit is not None:
@@ -955,8 +1078,8 @@ def bytes(
         params.append(offset)
 
     # Wrap in SUM query
-    query = f"SELECT COALESCE(SUM(LENGTH(key) + LENGTH(value)), 0) FROM ({base_query})"
-    cursor = txn.cnx.sqlite.execute(query, params)
+    hiquery = f"SELECT COALESCE(SUM(LENGTH(key) + LENGTH(value)), 0) FROM ({base_query})"
+    cursor = txn.cnx.sqlite.execute(hiquery, params)
     row = cursor.fetchone()
     cursor.close()
     return row[0]
@@ -966,7 +1089,7 @@ def bytes(
 def count(
     txn,
     key: _builtin_bytes,
-    other: _builtin_bytes,
+    other: Optional[_builtin_bytes] = None,
     offset: int = 0,
     limit: Optional[int] = None,
 ) -> int:
@@ -974,8 +1097,8 @@ def count(
 
     Args:
         conn: SQLite connection
-        key: Start key (inclusive if forward, exclusive if reverse)
-        other: End key (exclusive if forward, inclusive if reverse)
+        key: Start key (inclusive)
+        other: End key (exclusive), or None to scan to the end of the keyspace
         offset: Number of results to skip
         limit: Maximum results to count
 
@@ -983,19 +1106,25 @@ def count(
         Number of key-value pairs in the range
 
     Behavior:
-        - If key <= other: forward scan [key, other) in ascending order
-        - If key > other: reverse scan [other, key) in descending order
+        - Scans [min(key, other), max(key, other)) in both directions
+        - If other is None: scans [key, +inf) in ascending order
     """
-    if key <= other:
+    if other is None:
+        # Unbounded scan: key <= k
+        base_query = (
+            f"SELECT key FROM {txn.cnx.hikv.name} WHERE key >= ? ORDER BY key ASC"
+        )
+        params: List[Any] = [key]
+    elif key <= other:
         # Forward scan: key <= k < other
         base_query = (
-            "SELECT key FROM kv_store WHERE key >= ? AND key < ? ORDER BY key ASC"
+            f"SELECT key FROM {txn.cnx.hikv.name} WHERE key >= ? AND key < ? ORDER BY key ASC"
         )
         params: List[Any] = [key, other]
     else:
         # Reverse scan: other <= k < key
         base_query = (
-            "SELECT key FROM kv_store WHERE key >= ? AND key < ? ORDER BY key DESC"
+            f"SELECT key FROM {txn.cnx.hikv.name} WHERE key >= ? AND key < ? ORDER BY key DESC"
         )
         params: List[Any] = [other, key]
 
@@ -1010,11 +1139,30 @@ def count(
         params.append(offset)
 
     # Wrap in COUNT query
-    query = f"SELECT COUNT(*) FROM ({base_query})"
-    cursor = txn.cnx.sqlite.execute(query, params)
+    hiquery = f"SELECT COUNT(*) FROM ({base_query})"
+    cursor = txn.cnx.sqlite.execute(hiquery, params)
     row = cursor.fetchone()
     cursor.close()
     return row[0]
+
+
+def close(hikv: Hikv) -> None:
+    """Stop the worker threads of a Hikv instance and release its database file.
+
+    After close(), the file can be opened again with new(). close() is
+    terminal: do not use the instance afterwards.
+    """
+    real = None if hikv.db_path == ":memory:" else os.path.realpath(hikv.db_path)
+    if real is not None:
+        with _open_dbs_lock:
+            if _open_dbs.get(real) is hikv:
+                del _open_dbs[real]
+    # Shutdown sentinel, one per worker; queued after any pending tasks
+    for _ in hikv.worker_threads:
+        hikv.worker_queue.put(None)
+    for thread in hikv.worker_threads:
+        thread.join(timeout=5)
+    hikv.worker_threads.clear()
 
 
 def new(
@@ -1025,17 +1173,42 @@ def new(
     """
     Create a new Hikv instance with an initialized table.
 
+    Only one Hikv instance may have a given database file open at a time;
+    call close() on the previous instance before reopening the file.
+
     Args:
         db_path: Path to the SQLite database file.
-        pool_size: Maximum number of worker threads.
+        pool_size: Maximum number of worker threads. Must be >= 1.
         name: Name of the table to create with key and value BLOB fields.
+            Must be a valid identifier. All operations use this table.
 
     Returns:
         A Hikv namedtuple with configuration and state.
+
+    Raises:
+        ProgrammingError: If pool_size is less than 1, or another Hikv
+            instance already has this database file open.
+        ValueError: If name is not a valid identifier.
     """
     # Calculate default pool size if not provided
     if pool_size is None:
         pool_size = pool_size_default()
+    if pool_size < 1:
+        raise ProgrammingError(
+            f"pool_size must be a positive integer, got {pool_size}"
+        )
+    if not name.isidentifier():
+        raise ValueError(f"table name must be a valid identifier, got {name!r}")
+
+    # Register the database file so no second instance can open it
+    real = None if db_path == ":memory:" else os.path.realpath(db_path)
+    if real is not None:
+        with _open_dbs_lock:
+            if real in _open_dbs:
+                raise ProgrammingError(
+                    f"another Hikv instance is already open on {db_path!r}; "
+                    "call close() on it first"
+                )
 
     # Create the Hikv instance
     hikv = Hikv(
@@ -1045,22 +1218,33 @@ def new(
         worker_threads=[],
         worker_lock=threading.Lock(),
         subspace={},
+        name=name,
     )
 
-    # Initialize the table with key and value BLOB fields
-    cnx = sqlite3.connect(hikv.db_path, check_same_thread=False)
-    _cur = cnx.execute("PRAGMA journal_mode=WAL")
-    _cur.fetchall()
-    _cur.close()
-    cnx.execute(
-        f"""
-        CREATE TABLE IF NOT EXISTS {name} (
-            key BLOB PRIMARY KEY,
-            value BLOB NOT NULL
+    if real is not None:
+        with _open_dbs_lock:
+            _open_dbs[real] = hikv
+
+    try:
+        # Initialize the table with key and value BLOB fields
+        cnx = sqlite3.connect(hikv.db_path, check_same_thread=False)
+        _cur = cnx.execute("PRAGMA journal_mode=WAL")
+        _cur.fetchall()
+        _cur.close()
+        cnx.execute(
+            f"""
+            CREATE TABLE IF NOT EXISTS {name} (
+                key BLOB PRIMARY KEY,
+                value BLOB NOT NULL
+            )
+            """
         )
-        """
-    )
-    cnx.commit()
-    cnx.close()
+        cnx.commit()
+        cnx.close()
+    except BaseException:
+        if real is not None:
+            with _open_dbs_lock:
+                _open_dbs.pop(real, None)
+        raise
 
     return hikv

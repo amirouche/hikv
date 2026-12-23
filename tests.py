@@ -4,10 +4,13 @@ Simple tests for core hikv.py functions
 """
 
 import contextlib
+import inspect
 import os
 import sys
 import tempfile
 import uuid
+
+import pytest
 
 # Add the project root to Python path
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -16,14 +19,17 @@ from hikv import (
     BBH,
     Hikv,
     HikvCnx,
+    HikvException,
     HikvTxn,
     NStore,
+    ProgrammingError,
     Variable,
     apply,
     bytes,
     bytes_next,
     bytes_read,
     bytes_write,
+    close,
     count,
     delete,
     # Integration test functions
@@ -84,16 +90,16 @@ def test_bytes_write_none():
 
 
 def test_bytes_write_boolean():
-    """Test encoding booleans"""
-    assert bytes_write((True,)) == b"\x08"
-    assert bytes_write((False,)) == b"\x09"
+    """Test encoding booleans (False sorts before True)"""
+    assert bytes_write((False,)) == b"\x08"
+    assert bytes_write((True,)) == b"\x09"
 
 
 def test_bytes_write_integers():
-    """Test encoding integers"""
-    assert bytes_write((0,)) == b"\x04"
-    assert bytes_write((42,)) == b"\x05\x00\x00\x00\x00\x00\x00\x00*"
-    assert bytes_write((-42,)) == b"\x06\xff\xff\xff\xff\xff\xff\xff\xd5"
+    """Test encoding integers (negatives sort before zero before positives)"""
+    assert bytes_write((-42,)) == b"\x04\xff\xff\xff\xff\xff\xff\xff\xd5"
+    assert bytes_write((0,)) == b"\x05"
+    assert bytes_write((42,)) == b"\x06\x00\x00\x00\x00\x00\x00\x00*"
 
 
 def test_bytes_write_float():
@@ -299,9 +305,12 @@ def temp_hikv_db(pool_size=2):
         db = new(db_path=db_path, pool_size=pool_size)
         yield db
     finally:
-        # Clean up the temporary database file
-        if os.path.exists(db_path):
-            os.unlink(db_path)
+        close(db)
+        # Clean up the temporary database files (including WAL sidecars)
+        for suffix in ("", "-wal", "-shm"):
+            path = db_path + suffix
+            if os.path.exists(path):
+                os.unlink(path)
 
 
 def test_hikv_basic_workflow():
@@ -593,3 +602,318 @@ def test_transactional_decorator():
             )
 
         apply(db, test_exception_handling)
+
+
+def test_bytes_write_ordering_within_types():
+    """Encoded byte order must match value order within each type"""
+    ints = [-(2**63), -5, -1, 0, 1, 5, 2**63]
+    encoded = [bytes_write((v,)) for v in ints]
+    assert encoded == sorted(encoded)
+
+    floats = [-1e300, -3.14, -0.5, 0.5, 3.14, 1e300]
+    encoded_floats = [bytes_write((v,)) for v in floats]
+    assert encoded_floats == sorted(encoded_floats)
+
+    bools = [bytes_write((False,)), bytes_write((True,))]
+    assert bools == sorted(bools)
+
+    # bools are a separate type from ints: True == 1 but keys differ and
+    # bools sort after all numbers
+    assert bytes_write((True,)) != bytes_write((1,))
+    assert bytes_write((True,)) > bytes_write((2**63,))
+
+
+def test_bytes_write_zero_float_keeps_type():
+    """0.0 and -0.0 must roundtrip as floats, not collapse to int 0"""
+    assert bytes_read(bytes_write((0.0,))) == (0.0,)
+    assert isinstance(bytes_read(bytes_write((0.0,)))[0], float)
+    assert bytes_read(bytes_write((-0.0,)))[0] == 0.0
+    assert isinstance(bytes_read(bytes_write((-0.0,)))[0], float)
+
+
+def test_bytes_write_int_out_of_range():
+    """Ints beyond 64-bit payload range raise ValueError, not struct.error"""
+    with pytest.raises(ValueError):
+        bytes_write((2**64,))
+    with pytest.raises(ValueError):
+        bytes_write((-(2**64),))
+
+
+def test_bytes_next_empty_is_none():
+    """The empty prefix has no successor byte string"""
+    assert bytes_next(b"") is None
+
+
+def test_range_query_includes_negative_keys():
+    """A numeric range scan must include negative keys"""
+    with temp_hikv_db(pool_size=2) as db:
+        def seed(cnx):
+            set(cnx, bytes_write((-5,)), b"neg")
+            set(cnx, bytes_write((5,)), b"pos")
+
+        apply(db, seed)
+        res = apply(
+            db, lambda cnx: query(cnx, bytes_write((-100,)), bytes_write((100,)))
+        )
+        vals = sorted(bytes_read(k)[0] for k, _ in res)
+        assert vals == [-5, 5]
+
+
+def test_apply_is_atomic_on_exception():
+    """A failing apply() rolls back all of its writes (no inner commits)"""
+    with temp_hikv_db(pool_size=2) as db:
+
+        def fn(cnx):
+            set(cnx, b"a", b"1")
+            set(cnx, b"b", b"2")
+            raise ValueError("boom")
+
+        with pytest.raises(ValueError):
+            apply(db, fn)
+        assert apply(db, lambda cnx: query(cnx, b"a")) is None
+        assert apply(db, lambda cnx: query(cnx, b"b")) is None
+
+
+def test_apply_commits_inner_ops_once():
+    """Successful apply() persists everything, inner ops do not commit early"""
+    with temp_hikv_db(pool_size=2) as db:
+
+        def fn(cnx):
+            set(cnx, b"a", b"1")
+            nstore_add  # noqa: B018 - keep reference; fn only uses set/query
+            return query(cnx, b"a")
+
+        assert apply(db, fn) == b"1"
+        assert apply(db, lambda cnx: query(cnx, b"a")) == b"1"
+
+
+def test_pool_size_zero_forbidden():
+    """pool_size < 1 is rejected with hikv.ProgrammingError instead of hanging"""
+    assert issubclass(ProgrammingError, HikvException)
+    with tempfile.NamedTemporaryFile(suffix=".db", delete=False) as tmp:
+        db_path = tmp.name
+    try:
+        with pytest.raises(ProgrammingError):
+            new(db_path=db_path, pool_size=0)
+        with pytest.raises(ProgrammingError):
+            new(db_path=db_path, pool_size=-3)
+    finally:
+        for suffix in ("", "-wal", "-shm"):
+            path = db_path + suffix
+            if os.path.exists(path):
+                os.unlink(path)
+
+
+def test_worker_base_exception_does_not_hang():
+    """A BaseException in a worker is delivered to the caller; pool survives"""
+    with temp_hikv_db(pool_size=1) as db:
+
+        def boom(cnx):
+            raise KeyboardInterrupt
+
+        with pytest.raises(KeyboardInterrupt):
+            apply(db, boom)
+        # the worker is still alive and the pool still works
+        assert apply(db, lambda cnx: query(cnx, b"k")) is None
+
+
+def test_new_custom_table_name():
+    """The name= parameter selects the table used by all operations"""
+    with tempfile.NamedTemporaryFile(suffix=".db", delete=False) as tmp:
+        db_path = tmp.name
+    try:
+        db = new(db_path=db_path, pool_size=1, name="custom")
+        apply(db, lambda cnx: set(cnx, b"k", b"v"))
+        assert apply(db, lambda cnx: query(cnx, b"k")) == b"v"
+        with pytest.raises(ValueError):
+            new(db_path=db_path, pool_size=1, name='bad"; DROP TABLE x')
+        close(db)
+    finally:
+        for suffix in ("", "-wal", "-shm"):
+            path = db_path + suffix
+            if os.path.exists(path):
+                os.unlink(path)
+
+
+def test_nstore_registry_is_in_memory():
+    """Schema travels with code: reopening the file does not restore nstores"""
+    with tempfile.NamedTemporaryFile(suffix=".db", delete=False) as tmp:
+        db_path = tmp.name
+    try:
+        db = new(db_path=db_path, pool_size=1)
+        nstore(db, "rel", 3)
+        apply(db, lambda cnx: nstore_add(cnx, "rel", ("a", "b", "c")))
+        close(db)
+        db2 = new(db_path=db_path, pool_size=1)
+        assert "rel" not in db2.subspace
+        with pytest.raises(KeyError):
+            apply(
+                db2,
+                lambda cnx: nstore_ask(cnx, "rel", ("a", "b", "c")),
+            )
+        close(db2)
+    finally:
+        for suffix in ("", "-wal", "-shm"):
+            path = db_path + suffix
+            if os.path.exists(path):
+                os.unlink(path)
+
+
+def test_second_instance_same_file_forbidden():
+    """Only one Hikv instance may have a database file open at a time"""
+    with tempfile.NamedTemporaryFile(suffix=".db", delete=False) as tmp:
+        db_path = tmp.name
+    try:
+        db = new(db_path=db_path, pool_size=1)
+        with pytest.raises(ProgrammingError):
+            new(db_path=db_path, pool_size=1)
+        # after close(), the file can be opened again
+        close(db)
+        db2 = new(db_path=db_path, pool_size=1)
+        apply(db2, lambda cnx: set(cnx, b"k", b"v"))
+        assert apply(db2, lambda cnx: query(cnx, b"k")) == b"v"
+        close(db2)
+    finally:
+        for suffix in ("", "-wal", "-shm"):
+            path = db_path + suffix
+            if os.path.exists(path):
+                os.unlink(path)
+
+
+def test_readonly_allows_reads():
+    """readonly=True applies can read"""
+    with temp_hikv_db(pool_size=2) as db:
+        apply(db, lambda cnx: set(cnx, b"k", b"v"))
+        assert apply(db, lambda cnx: query(cnx, b"k"), readonly=True) == b"v"
+        assert apply(db, lambda cnx: count(cnx, b"", b"\xff"), readonly=True) == 1
+
+
+def test_readonly_forbids_writes_in_debug():
+    """In debug mode (no -O, asserts active) write ops in a readonly apply
+    raise AssertionError and write nothing"""
+    with temp_hikv_db(pool_size=2) as db:
+        with pytest.raises(AssertionError):
+            apply(db, lambda cnx: set(cnx, b"k", b"v"), readonly=True)
+        with pytest.raises(AssertionError):
+            apply(db, lambda cnx: delete(cnx, b"k"), readonly=True)
+        # nothing was written (rolled back)
+        assert apply(db, lambda cnx: query(cnx, b"k")) is None
+
+
+def test_nstore_name_conflict_rejected():
+    """Re-registering a name with a different config raises instead of
+    silently orphaning the old store's data"""
+    with temp_hikv_db(pool_size=1) as db:
+        nstore(db, "rel", 2)
+        with pytest.raises(ValueError):
+            nstore(db, "rel", 3)
+        # identical re-registration is a no-op
+        nstore(db, "rel", 2)
+        assert db.subspace["rel"].n == 2
+
+
+def test_nstore_query_skips_foreign_keys():
+    """Raw keys sharing an nstore's byte prefix must not crash nstore_query"""
+    with temp_hikv_db(pool_size=1) as db:
+        nstore(db, "rel", 3)
+        apply(db, lambda cnx: nstore_add(cnx, "rel", ("a", "b", "c")))
+        apply(db, lambda cnx: set(cnx, bytes_write(("rel", 0, "x")), b"evil"))
+        apply(db, lambda cnx: set(cnx, bytes_write(("rel", 0, "x", "y", "z", "w")), b"evil2"))
+        res = apply(
+            db,
+            lambda cnx: nstore_query(
+                cnx, "rel", (Variable("s"), Variable("p"), Variable("o"))
+            ),
+        )
+        assert res == [{"s": "a", "p": "b", "o": "c"}]
+
+
+def test_nstore_query_dedupes_bindings():
+    """Repeated/overlapping patterns emit each distinct binding once"""
+    with temp_hikv_db(pool_size=1) as db:
+        nstore(db, "rel", 3)
+
+        def seed(cnx):
+            nstore_add(cnx, "rel", ("alice", "knows", "bob"))
+            nstore_add(cnx, "rel", ("bob", "knows", "charlie"))
+
+        apply(db, seed)
+        res = apply(
+            db,
+            lambda cnx: nstore_query(
+                cnx,
+                "rel",
+                (Variable("s"), Variable("p"), Variable("o")),
+                (Variable("s"), Variable("p"), Variable("o")),
+            ),
+        )
+        assert len(res) == 2
+
+
+def test_nstore_query_join_via_shared_variable():
+    """Patterns sharing a variable are joined, not cross-multiplied"""
+    with temp_hikv_db(pool_size=1) as db:
+        nstore(db, "rel", 3)
+
+        def seed(cnx):
+            nstore_add(cnx, "rel", ("alice", "knows", "bob"))
+            nstore_add(cnx, "rel", ("alice", "likes", "python"))
+            nstore_add(cnx, "rel", ("bob", "knows", "charlie"))
+
+        apply(db, seed)
+        res = apply(
+            db,
+            lambda cnx: nstore_query(
+                cnx,
+                "rel",
+                (Variable("s"), "knows", Variable("o")),
+                (Variable("s"), "likes", Variable("x")),
+            ),
+        )
+        # only alice both knows someone and likes something: the shared
+        # variable s must join the two patterns, not cross-multiply them
+        assert res == [{"s": "alice", "o": "bob", "x": "python"}]
+
+
+def test_nstore_indices_cached():
+    """Permutation indices are computed once per n and cached at runtime"""
+    from hikv import _nstore_indices_cached
+
+    assert _nstore_indices_cached(3) is _nstore_indices_cached(3)
+    a = nstore_indices(3)
+    b = nstore_indices(3)
+    assert a == b
+    assert a is not b  # public API hands out fresh lists
+
+
+def test_bbh_hex_normalized_lowercase():
+    """BBH hex strings normalize to lowercase so roundtrips are stable"""
+    assert BBH("A" * 64).value == "a" * 64
+    assert bytes_read(bytes_write((BBH("A" * 64),))) == (BBH("a" * 64),)
+
+
+def test_delete_has_no_limit_offset():
+    """delete() supports single-key and range deletes only.
+
+    limit/offset were dropped because DELETE ... LIMIT requires SQLite to be
+    built with SQLITE_ENABLE_UPDATE_DELETE_LIMIT, which many builds lack.
+    """
+    params = inspect.signature(delete).parameters
+    assert list(params) == ["txn", "key", "other"]
+
+    with temp_hikv_db(pool_size=2) as db:
+        apply(db, lambda cnx: [set(cnx, bytes_write((i,)), b"v") for i in range(10)])
+        # range delete removes the whole [lo, hi) range and returns the count
+        n = apply(db, lambda cnx: delete(cnx, bytes_write((2,)), bytes_write((5,))))
+        assert n == 3
+        remaining = apply(db, lambda cnx: count(cnx, bytes_write((0,)), bytes_write((10,))))
+        assert remaining == 7
+        # single-key delete
+        n = apply(db, lambda cnx: delete(cnx, bytes_write((0,))))
+        assert n == 1
+        # reverse argument order deletes the same set
+        apply(db, lambda cnx: set(cnx, bytes_write((7,)), b"v"))
+        n = apply(db, lambda cnx: delete(cnx, bytes_write((8,)), bytes_write((6,))))
+        assert n == 2
+        remaining = apply(db, lambda cnx: count(cnx, bytes_write((0,)), bytes_write((10,))))
+        assert remaining == 4

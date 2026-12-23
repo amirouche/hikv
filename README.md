@@ -16,19 +16,31 @@ the [Beyond Babel](https://github.com/amirouche/bb.py) (`bb.py`) project.
 ## Features
 
 - **Ordered keys** — keys are encoded so that byte-wise (lexicographic) order
-  matches value order across types: `None`, bools, ints, floats, strings,
-  bytes, UUIDs, BBH hashes, and nested tuples (`hikv.bytes_write` /
-  `hikv.bytes_read`). Range scans and prefix queries come for free.
+  matches value order within each type: `None`, bytes, strings, nested
+  tuples, ints (negatives < zero < positives), floats, bools (`False` <
+  `True`), UUIDs, and BBH hashes (`hikv.bytes_write` / `hikv.bytes_read`).
+  Types are ordered by a type marker byte and never interleave (bools are a
+  separate type from ints; ints and floats are separate types too — keep key
+  positions homogeneous if you range-scan over them). Range scans and prefix
+  queries come for free.
 - **SQLite storage, pooled access** — one connection per worker thread, WAL
   mode, writes serialized through a lock so SQLite's single-writer constraint
-  is respected while reads stay concurrent.
+  is respected while reads stay concurrent. Only one `Hikv` instance may
+  have a database file open at a time (`new()` raises `ProgrammingError`
+  otherwise); call `hikv.close(db)` to stop workers and release the file.
+  `hikv.apply(db, fn, readonly=True)` runs a read-only apply that skips the
+  write lock; write operations (`set`/`delete`) assert against it in debug mode
+  (asserts are compiled out under `python -O`).
 - **NStore** — n-tuple stores (`hikv.nstore`) that auto-materialize every
   permutation as an index, so pattern queries with `Variable` in any position
   are a single prefix range scan.
 - **BBH** — first-class 32-byte content-addressed hash type
   (Beyond Babel Hash), tying storage to bb.py's hash-of-logic identity.
-- **Transactional API** — `@hikv.transactional` gives commit/rollback with
-  clean nesting; `hikv.apply(db, fn)` runs `fn` on a pooled connection.
+- **Transactional API** — `hikv.apply(db, fn)` runs `fn` in a single
+  transaction on a pooled connection: one commit on success, full rollback on
+  error. Nested `@hikv.transactional` calls only use savepoints, so inner
+  operations never commit on their own. The nstore registry is in-memory only:
+  the schema travels with the code, not the database file.
 
 ## Install
 
