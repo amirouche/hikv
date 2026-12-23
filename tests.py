@@ -1105,13 +1105,12 @@ def test_bytes_write_requires_tuple_or_list():
     """bytes_write asserts a tuple-or-list argument in debug mode (compiled
     out under python -O): a raw bytes/str would otherwise be iterated as ints
     or chars"""
-    from typing import Any
-
-    fn: Any = bytes_write  # hide the signature: the AssertionError is the point
+    # the ignore is scoped to these two lines: they deliberately violate the
+    # signature to check the runtime assert
     with pytest.raises(AssertionError):
-        fn(b"ab")
+        bytes_write(b"ab")  # ty: ignore[invalid-argument-type]
     with pytest.raises(AssertionError):
-        fn("ab")
+        bytes_write("ab")  # ty: ignore[invalid-argument-type]
     # a list encodes exactly like the equivalent tuple
     assert bytes_write([1, 2]) == bytes_write((1, 2))
 
