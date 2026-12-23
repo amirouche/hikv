@@ -4,9 +4,10 @@
 
 An ordered key-value store on SQLite, in a single file with zero dependencies.
 
-`hikv` provides a thread-safe, order-preserving key-value store with a
-connection pool, plus n-tuple stores with pattern matching — extracted from
-the [Beyond Babel](https://github.com/amirouche/bb.py) (`bb.py`) project.
+`hikv` provides thread-safe, synchronous and asynchronous, order-preserving
+key-value storage with a connection pool, plus n-tuple stores with pattern
+matching — extracted from the [Beyond Babel](https://github.com/amirouche/bb.py)
+(`bb.py`) project.
 
 [![Tests](https://github.com/amirouche/hikv/actions/workflows/test.yml/badge.svg)](https://github.com/amirouche/hikv/actions/workflows/test.yml)
 
