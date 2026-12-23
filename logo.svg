@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 264 64" width="264" height="64" role="img" aria-label="hikv logo">
+  <title>hikv</title>
+  <!-- stacked bars in ascending order: the order-preserving key encoding -->
+  <g fill="#0b7285">
+    <rect x="8"  y="6"  width="16" height="7" rx="3.5"/>
+    <rect x="8"  y="17" width="24" height="7" rx="3.5"/>
+    <rect x="8"  y="28" width="32" height="7" rx="3.5" fill="#1098ad"/>
+    <rect x="8"  y="39" width="40" height="7" rx="3.5"/>
+    <rect x="8"  y="50" width="48" height="7" rx="3.5"/>
+  </g>
+  <text x="68" y="44" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="38" font-weight="700" fill="#14181d" letter-spacing="1">hikv</text>
+</svg>

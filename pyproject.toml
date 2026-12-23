@@ -6,6 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "hikv"
 version = "0.1.0"
 description = "Ordered key-value store on SQLite with a thread-safe connection pool, order-preserving keys, and n-tuple indices"
+readme = "README.md"
 requires-python = ">=3.9"
 authors = [
     {name = "Amirouche Boubekki"}
