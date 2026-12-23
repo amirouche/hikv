@@ -20,7 +20,7 @@ classifiers = [
 ]
 
 [project.urls]
-Repository = "https://github.com/amirouche/python-bonafide"
+Repository = "https://github.com/amirouche/hikv"
 
 [tool.setuptools]
 py-modules = ["hikv"]
