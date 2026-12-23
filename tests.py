@@ -1101,6 +1101,18 @@ def test_variable_cannot_be_encoded():
         bytes_write((Variable("x"),))
 
 
+def test_bytes_write_requires_tuple_or_list():
+    """bytes_write asserts a tuple-or-list argument in debug mode (compiled
+    out under python -O): a raw bytes/str would otherwise be iterated as ints
+    or chars"""
+    with pytest.raises(AssertionError):
+        bytes_write(b"ab")
+    with pytest.raises(AssertionError):
+        bytes_write("ab")
+    # a list encodes exactly like the equivalent tuple
+    assert bytes_write([1, 2]) == bytes_write((1, 2))
+
+
 def test_apply_async_basic():
     """apply_async runs sync functions on a worker without blocking the loop"""
     import asyncio

@@ -304,7 +304,14 @@ def _bytes_read_one(data: bytes, pos: int = 0) -> Tuple[Any, int]:
 
 
 def bytes_write(items: Tuple) -> bytes:
-    """Encode a tuple to bytes with order preservation."""
+    """Encode a tuple (or list) to bytes with order preservation.
+
+    ``items`` must be a tuple or list; the assert is compiled out under
+    python -O. A list encodes the same as the equivalent tuple.
+    """
+    assert isinstance(items, (tuple, list)), (
+        f"items must be a tuple or list, got {type(items)}"
+    )
     return b"".join(_bytes_write_one(item) for item in items)
 
 

@@ -24,11 +24,8 @@ limitations. See `README.md` for the feature overview.
   `+inf`, but `NaN != NaN` in Python — don't rely on NaN keys for lookups.
 - **`UUID` order is `.bytes` lexicographic order**, which matches time order
   for ULID-style (v7) UUIDs but not for v1 UUIDs.
-- **`list` values are accepted by `bytes_write` but decode as `tuple`** —
-  the element type is not preserved.
-- **`bytes_write` expects a tuple.** Passing a raw `bytes` object does not
-  raise; it is iterated and encoded as a tuple of ints (`bytes_write(b"ab")`
-  encodes as `(97, 98)`).
+- **`list` values (including the top-level argument of `bytes_write`) are
+  accepted but decode as `tuple`** — the element type is not preserved.
 - **`Variable` cannot be encoded** as a key (`ValueError`); bind it first.
 
 ## Storage and lifecycle
@@ -65,11 +62,12 @@ limitations. See `README.md` for the feature overview.
 - **Writes are serialized through a single lock** (one write transaction at
   a time); `readonly=True` applies skip the lock and run concurrently with
   each other and with a writer (WAL mode).
-- **`readonly` and the `bytes` type checks on `set()`/`delete()` are
+- **`readonly` and the type checks on `set()`/`delete()`/`bytes_write()` are
   `assert`s — they are compiled out under `python -O`.** Under `-O`, a
-  readonly apply can write, and non-`bytes` keys/values are accepted and
+  readonly apply can write, non-`bytes` keys/values are accepted and
   stored with SQLite's own type affinity (TEXT/INTEGER), which breaks BLOB
-  ordering in range scans. Run production code without `-O`, or validate
+  ordering in range scans, and `bytes_write(b"ab")` silently encodes as
+  `(97, 98)`. Run production code without `-O`, or validate
   inputs yourself.
 - **Range reads materialize.** `query()`, `nstore_query()` return the full
   result as a Python list; only `count()`/`bytes()` aggregate in SQL. Large
