@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Simple tests for core bonafide.py functions
+Simple tests for core hikv.py functions
 """
 
 import sys
@@ -12,7 +12,7 @@ import tempfile
 # Add the project root to Python path
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from bonafide import (
+from hikv import (
     pool_size_default,
     bytes_write,
     bytes_read,
