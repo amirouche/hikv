@@ -1278,3 +1278,46 @@ def test_reentrant_apply_async_from_worker():
         assert apply(db, outer) == b"1"
         assert apply(db, lambda cnx: query(cnx, b"inner")) == b"1"
         assert apply(db, lambda cnx: query(cnx, b"outer")) == b"1"
+
+
+def test_new_same_path_concurrent_race_single_winner(monkeypatch):
+    """The _open_dbs check-and-register in new() is atomic: two threads racing
+    new() on the same path get exactly one live instance; the loser raises
+    ProgrammingError"""
+    import queue
+    import threading
+    import time
+
+    class SlowQueue(queue.Queue):
+        def __init__(self, *a, **k):
+            # widen the window between the first check and the registration
+            time.sleep(0.5)
+            super().__init__(*a, **k)
+
+    with tempfile.NamedTemporaryFile(suffix=".db", delete=False) as tmp:
+        db_path = tmp.name
+    monkeypatch.setattr(queue, "Queue", SlowQueue)
+    outcomes = {}
+
+    def opener(tag):
+        try:
+            outcomes[tag] = new(db_path=db_path, pool_size=1)
+        except ProgrammingError as e:
+            outcomes[tag] = e
+
+    t1 = threading.Thread(target=opener, args=("A",))
+    t1.start()
+    time.sleep(0.2)
+    t2 = threading.Thread(target=opener, args=("B",))
+    t2.start()
+    t1.join()
+    t2.join()
+
+    winners = [v for v in outcomes.values() if isinstance(v, Hikv)]
+    losers = [v for v in outcomes.values() if isinstance(v, ProgrammingError)]
+    assert len(winners) == 1 and len(losers) == 1, outcomes
+    close(winners[0])
+    for suffix in ("", "-wal", "-shm"):
+        path = db_path + suffix
+        if os.path.exists(path):
+            os.unlink(path)

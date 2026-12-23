@@ -1504,10 +1504,17 @@ def new(
         name=name,
     )
 
-    with _open_dbs_lock:
-        _open_dbs[real] = hikv
-
     try:
+        # Check-and-register atomically: two threads racing new() on the same
+        # path must not both end up with a live instance
+        with _open_dbs_lock:
+            if real in _open_dbs:
+                raise ProgrammingError(
+                    f"another Hikv instance is already open on {db_path!r}; "
+                    "call close() on it first"
+                )
+            _open_dbs[real] = hikv
+
         # Initialize the table with key and value BLOB fields
         cnx = sqlite3.connect(hikv.db_path, check_same_thread=False)
         _cur = cnx.execute("PRAGMA journal_mode=WAL")
