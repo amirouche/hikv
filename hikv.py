@@ -771,18 +771,28 @@ def _nstore_bind_pattern(pattern: Tuple, bindings: Dict[str, Any]) -> Tuple:
     )
 
 
+def _encoded_equal(a: Any, b: Any) -> bool:
+    """Type-strict value equality: same type and same encoded bytes, matching
+    the key encoding where 1, 1.0 and True are distinct and NaN equals itself
+    by bit pattern."""
+    return bytes_write((a,)) == bytes_write((b,))
+
+
 def _nstore_bind_tuple(
     pattern: Tuple, tuple_items: Tuple, seed: Dict[str, Any]
 ) -> Optional[Dict[str, Any]]:
     """Bind variables in pattern to values from matching tuple.
 
     Returns None when the tuple does not match: a Variable that appears more
-    than once in the pattern must bind to the same value at every position.
+    than once in the pattern must bind to the same value (by encoding, i.e.
+    type-strict) at every position.
     """
     result = dict(seed)
     for pattern_item, tuple_item in zip(pattern, tuple_items):
         if isinstance(pattern_item, Variable):
-            if pattern_item.name in result and result[pattern_item.name] != tuple_item:
+            if pattern_item.name in result and not _encoded_equal(
+                result[pattern_item.name], tuple_item
+            ):
                 return None
             result[pattern_item.name] = tuple_item
     return result
@@ -852,11 +862,13 @@ def nstore_query(
         bindings = new_bindings
 
     # Multiple patterns can produce the same binding via different paths;
-    # return each distinct binding once, preserving order
+    # return each distinct binding once, preserving order. The marker uses the
+    # encoded values so bindings that differ only by type (1 vs 1.0 vs True)
+    # stay distinct, matching _encoded_equal.
     seen = _builtin_set()
     out = []
     for binding in bindings:
-        marker = tuple(sorted(binding.items()))
+        marker = tuple(sorted((k, bytes_write((v,))) for k, v in binding.items()))
         if marker not in seen:
             seen.add(marker)
             out.append(binding)
