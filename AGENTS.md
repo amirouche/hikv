@@ -13,12 +13,12 @@ uv run pytest    # just the test suite (tests.py)
 
 ## Commits: conventional commits
 
-- Format: `<type>: <subject>` — lowercase, imperative, no trailing period.
-  e.g. `fix: guard HikvTxn.sqlite against transaction-control SQL`
-- Types in use here: `feat:`, `fix:`, `tests:`, `docs:`, `ci:`, `refactor:`,
-  `perf:`, `chore:`.
-- Keep commits small and single-purpose. A bug fix and its regression test
-  are separate commits: `tests:` first, then `fix:` (see below).
+1. Format: `<type>: <subject>` — lowercase, imperative, no trailing period.
+   e.g. `fix: guard HikvTxn.sqlite against transaction-control SQL`
+2. Types in use here: `feat:`, `fix:`, `tests:`, `docs:`, `ci:`, `refactor:`,
+   `perf:`, `chore:`.
+3. Keep commits small and single-purpose. A bug fix and its regression test
+   are separate commits: `tests:` first, then `fix:` (see below).
 
 ## Fixes: red test first
 
@@ -34,22 +34,28 @@ Never land a fix without its red test in history.
 
 ## Code style: function-based Python, naming scheme
 
-- Functions, not classes, except the core data types (`Hikv`, `HikvCnx`,
-  `HikvTxn`, `NStore`, `BBH`, `Variable`, exceptions). Operations are plain
-  functions taking the handle as first argument: `set(txn, key, value)`,
-  `nstore_query(txn, name, pattern)`, `apply(db, fn, ...)`.
-- Name functions `<type>_<name>_<verb>[_<complement_as_necessary>]`, e.g.
-  `bytes_write`, `bytes_read`, `bytes_next`, `nstore_add`, `nstore_query`,
-  `pool_size_default`, `apply`, `new`.
-- Internal helpers get a leading underscore: `_bytes_write_one`,
-  `_nstore_permute`, `_apply_submit`, `_hikv_worker`.
-- Tests are named `test_<type>_<name>_<verb>[_<complement>]`, e.g.
-  `test_bytes_write_read_roundtrip`, `test_apply_is_atomic_on_exception`.
-- Keep type hints (checked with `ty`); assert argument types at the
-  boundary where the API contract requires it.
+1. Functions, not classes, except the core data types (`Hikv`, `HikvCnx`,
+   `HikvTxn`, `NStore`, `BBH`, `Variable`, exceptions). Operations are plain
+   functions taking the handle as first argument: `set(txn, key, value)`,
+   `nstore_query(txn, name, pattern)`, `apply(db, fn, ...)`.
+2. Name functions `<type>_<name>_<verb>[_<complement_as_necessary>]`, e.g.
+   `bytes_write`, `bytes_read`, `bytes_next`, `nstore_add`, `nstore_query`,
+   `pool_size_default`, `apply`, `new`.
+3. Internal helpers get a leading underscore: `_bytes_write_one`,
+   `_nstore_permute`, `_apply_submit`, `_hikv_worker`.
+4. Tests are named `test_<type>_<name>_<verb>[_<complement>]`, e.g.
+   `test_bytes_write_read_roundtrip`, `test_apply_is_atomic_on_exception`.
+5. Keep type hints (checked with `ty`); assert argument types at the
+   boundary where the API contract requires it.
 
 ## Git: no push without notice
 
-- Never run `git push` — including tags, which trigger the PyPI publish
-  workflow — without telling the user first and getting an explicit go-ahead.
-- Local commits are fine and expected; pushing is not.
+1. Never run `git push` — including tags, which trigger the PyPI publish
+   workflow — without telling the user first and getting an explicit go-ahead.
+2. Local commits are fine and expected; pushing is not.
+
+## Markdown: always numbered lists
+
+1. In every Markdown file you create or edit (AGENTS.md, README.md,
+   LIMITS.md, docs, commit-message bodies), use numbered lists
+   (`1.`, `2.`, `3.`, …) — never `-` dash bullets.
