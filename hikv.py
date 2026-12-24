@@ -392,10 +392,11 @@ class HikvTxn(namedtuple("HikvTxn", ["cnx", "readonly"])):
 
 _hikv_savepoint_ids = itertools.count()
 
-# thread ident -> HikvCnx of hikv worker threads, so a reentrant apply() from
-# inside a worker can run inline on the worker's own connection instead of
-# deadlocking on the non-reentrant worker lock
-_worker_connections: Dict[int, HikvCnx] = {}
+# thread ident -> HikvTxn of hikv worker threads (the txn carries the current
+# task's readonly flag), so a reentrant apply() from inside a worker can run
+# inline on the worker's own connection instead of deadlocking on the
+# non-reentrant worker lock
+_worker_connections: Dict[int, HikvTxn] = {}
 _worker_connections_lock = threading.Lock()
 
 
@@ -916,7 +917,7 @@ def _hikv_worker(hikv: Hikv) -> None:
     """
     cnx = _hikv_new_connection(hikv)
     with _worker_connections_lock:
-        _worker_connections[threading.get_ident()] = cnx
+        _worker_connections[threading.get_ident()] = HikvTxn(cnx, False)
 
     try:
         while True:
@@ -925,6 +926,8 @@ def _hikv_worker(hikv: Hikv) -> None:
                 hikv.worker_queue.task_done()
                 break
             task_id, func, args, kwargs, result_queue, readonly = task
+            with _worker_connections_lock:
+                _worker_connections[threading.get_ident()] = HikvTxn(cnx, readonly)
             try:
                 if not cnx.sqlite.in_transaction:
                     cnx.sqlite.execute("BEGIN")
@@ -956,7 +959,7 @@ def _hikv_worker(hikv: Hikv) -> None:
                     pass
                 cnx = _hikv_new_connection(hikv)
                 with _worker_connections_lock:
-                    _worker_connections[threading.get_ident()] = cnx
+                    _worker_connections[threading.get_ident()] = HikvTxn(cnx, readonly)
             finally:
                 hikv.worker_queue.task_done()
     finally:
@@ -1075,21 +1078,25 @@ def _apply_reentrant(
 
     Returns (handled, result). A reentrant call runs on the worker's own
     connection inside the current transaction, using a savepoint, instead of
-    enqueueing a task that the busy worker could never run (deadlock).
+    enqueueing a task that the busy worker could never run (deadlock). The
+    readonly flag is inherited from the outer transaction (effective readonly
+    is the OR of both), so a readonly apply can never commit writes through a
+    nested non-readonly call.
     """
     with _worker_connections_lock:
-        worker_cnx = _worker_connections.get(threading.get_ident())
-    if worker_cnx is None or worker_cnx.hikv is not hikv:
+        worker_txn = _worker_connections.get(threading.get_ident())
+    if worker_txn is None or worker_txn.hikv is not hikv:
         return False, None
+    effective_readonly = readonly or worker_txn.readonly
     savepoint = "hikv_sp_%d" % next(_hikv_savepoint_ids)
-    worker_cnx.sqlite.execute("SAVEPOINT %s" % savepoint)
+    worker_txn.sqlite.execute("SAVEPOINT %s" % savepoint)
     try:
-        out = func(HikvTxn(worker_cnx, readonly), *args, **kwargs)
+        out = func(HikvTxn(worker_txn.cnx, effective_readonly), *args, **kwargs)
     except BaseException:
-        worker_cnx.sqlite.execute("ROLLBACK TO %s" % savepoint)
-        worker_cnx.sqlite.execute("RELEASE %s" % savepoint)
+        worker_txn.sqlite.execute("ROLLBACK TO %s" % savepoint)
+        worker_txn.sqlite.execute("RELEASE %s" % savepoint)
         raise
-    worker_cnx.sqlite.execute("RELEASE %s" % savepoint)
+    worker_txn.sqlite.execute("RELEASE %s" % savepoint)
     return True, out
 
 
@@ -1179,20 +1186,11 @@ async def apply_async(
     # If called from one of this instance's worker threads (e.g. a nested
     # event loop inside fn), run inline via a savepoint: enqueueing a task
     # would deadlock the busy worker. This check must happen on the calling
-    # thread, before any delegation to the executor.
-    with _worker_connections_lock:
-        worker_cnx = _worker_connections.get(threading.get_ident())
-    if worker_cnx is not None and worker_cnx.hikv is hikv:
-        savepoint = "hikv_sp_%d" % next(_hikv_savepoint_ids)
-        worker_cnx.sqlite.execute("SAVEPOINT %s" % savepoint)
-        try:
-            out = func(HikvTxn(worker_cnx, readonly), *args, **kwargs)
-        except BaseException:
-            worker_cnx.sqlite.execute("ROLLBACK TO %s" % savepoint)
-            worker_cnx.sqlite.execute("RELEASE %s" % savepoint)
-            raise
-        worker_cnx.sqlite.execute("RELEASE %s" % savepoint)
-        return out
+    # thread, before any delegation to the executor. _apply_reentrant also
+    # makes the readonly flag inherit the outer transaction's.
+    handled, out = _apply_reentrant(hikv, func, args, kwargs, readonly)
+    if handled:
+        return cast(T, out)
     # Run the whole blocking apply() (locks, enqueue, wait, release) on one
     # executor thread, so the event loop is never blocked. One executor
     # thread per in-flight call keeps the lock ordering acyclic: executor

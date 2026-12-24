@@ -1345,3 +1345,26 @@ def test_readonly_apply_not_blocked_by_inflight_write():
         elapsed = time.monotonic() - t0
         t.join()
         assert elapsed < 1.5, f"readonly apply blocked {elapsed:.2f}s behind a write"
+
+
+def test_reentrant_apply_inherits_outer_readonly():
+    """A readonly outer apply stays readonly for reentrant calls: a nested
+    apply(readonly=False) raises on write and commits nothing"""
+    with temp_hikv_db(pool_size=1) as db:
+
+        def inner(txn):
+            set(txn, b"pwned", b"1")
+
+        def outer(txn):
+            apply(db, inner, readonly=False)
+
+        with pytest.raises(AssertionError):
+            apply(db, outer, readonly=True)
+        assert apply(db, lambda cnx: query(cnx, b"pwned"), readonly=True) is None
+
+        # a non-readonly outer can still write through a reentrant call
+        def outer_write(txn):
+            apply(db, inner, readonly=False)
+            return query(txn, b"pwned")
+
+        assert apply(db, outer_write) == b"1"
