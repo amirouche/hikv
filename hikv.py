@@ -10,6 +10,7 @@ import inspect
 import itertools
 import os
 import queue
+import re
 import sqlite3
 import struct
 import threading
@@ -371,6 +372,46 @@ Hikv = namedtuple(
 HikvCnx = namedtuple("HikvCnx", ["hikv", "sqlite"])
 
 
+# Statements that would break hikv's transaction/locking guarantees if user
+# code ran them on the exposed connection mid-transaction
+_FORBIDDEN_SQL = re.compile(
+    r"(?:^|;)\s*(BEGIN|COMMIT|ROLLBACK|END|SAVEPOINT|RELEASE|ATTACH|DETACH|VACUUM)\b",
+    re.IGNORECASE,
+)
+_FORBIDDEN_PRAGMA = re.compile(
+    r"(?:^|;)\s*PRAGMA\s+(journal_mode|locking_mode)\b", re.IGNORECASE
+)
+
+
+class _GuardedSqlite:
+    """Wrapper around the sqlite3.Connection exposed to user functions via
+    HikvTxn.sqlite: delegates everything, but refuses transaction-control
+    statements, so user code cannot commit or roll back mid-transaction or
+    switch journal/locking mode behind hikv's back. Internal hikv code uses
+    the raw connection via txn.cnx.sqlite."""
+
+    def __init__(self, sqlite):
+        self._sqlite = sqlite
+
+    def _check(self, sql: str) -> None:
+        if _FORBIDDEN_SQL.search(sql) or _FORBIDDEN_PRAGMA.search(sql):
+            raise ProgrammingError(
+                "transaction control is managed by hikv; refusing to execute: "
+                + sql.strip().splitlines()[0][:80]
+            )
+
+    def execute(self, sql, *args, **kwargs):
+        self._check(sql)
+        return self._sqlite.execute(sql, *args, **kwargs)
+
+    def executescript(self, sql, *args, **kwargs):
+        self._check(sql)
+        return self._sqlite.executescript(sql, *args, **kwargs)
+
+    def __getattr__(self, name):
+        return getattr(self._sqlite, name)
+
+
 class HikvTxn(namedtuple("HikvTxn", ["cnx", "readonly"])):
     """A transaction handle.
 
@@ -379,7 +420,11 @@ class HikvTxn(namedtuple("HikvTxn", ["cnx", "readonly"])):
     (asserts are compiled out under ``python -O``).
 
     Exposes the underlying connection's attributes so it can be used
-    interchangeably with HikvCnx by user functions.
+    interchangeably with HikvCnx by user functions. ``sqlite`` is a guarded
+    view (_GuardedSqlite): transaction-control statements (COMMIT, SAVEPOINT,
+    journal_mode changes, ...) are refused so user code cannot break the
+    transaction hikv is running. ``cnx`` is internal — hikv code uses it to
+    reach the raw connection.
     """
 
     __slots__ = ()
@@ -393,7 +438,7 @@ class HikvTxn(namedtuple("HikvTxn", ["cnx", "readonly"])):
 
     @property
     def sqlite(self):
-        return self.cnx.sqlite
+        return _GuardedSqlite(self.cnx.sqlite)
 
 
 _hikv_savepoint_ids = itertools.count()
@@ -1106,15 +1151,16 @@ def _apply_reentrant(
     if worker_txn is None or worker_txn.hikv is not hikv:
         return False, None
     effective_readonly = readonly or worker_txn.readonly
+    sqlite = worker_txn.cnx.sqlite  # raw connection: savepoints are hikv-internal
     savepoint = "hikv_sp_%d" % next(_hikv_savepoint_ids)
-    worker_txn.sqlite.execute("SAVEPOINT %s" % savepoint)
+    sqlite.execute("SAVEPOINT %s" % savepoint)
     try:
         out = func(HikvTxn(worker_txn.cnx, effective_readonly), *args, **kwargs)
     except BaseException:
-        worker_txn.sqlite.execute("ROLLBACK TO %s" % savepoint)
-        worker_txn.sqlite.execute("RELEASE %s" % savepoint)
+        sqlite.execute("ROLLBACK TO %s" % savepoint)
+        sqlite.execute("RELEASE %s" % savepoint)
         raise
-    worker_txn.sqlite.execute("RELEASE %s" % savepoint)
+    sqlite.execute("RELEASE %s" % savepoint)
     return True, out
 
 
