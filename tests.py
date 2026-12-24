@@ -1434,3 +1434,31 @@ def test_bbh_make_bypass_rejected_at_encode():
 def test_bbh_bytes_write_read_roundtrip_inside_tuple():
     b = BBH(b"y" * 32)
     assert bytes_read(bytes_write((b, "x"))) == (b, "x")
+
+
+def test_nstore_repeated_variable_equality_is_type_strict():
+    """(1, True) and (1, 1.0) must not match (x, x): the key encoding keeps
+    types distinct, so repeated-Variable equality must too (Python's != would
+    treat 1 == True == 1.0)"""
+    with temp_hikv_db(pool_size=1) as db:
+        nstore(db, "rel", 2)
+        apply(db, nstore_add, "rel", (1, True))
+        apply(db, nstore_add, "rel", (1, 1.0))
+        apply(db, nstore_add, "rel", (2, 2))
+        res = apply(
+            db, lambda cnx: nstore_query(cnx, "rel", (Variable("x"), Variable("x")))
+        )
+        assert res == [{"x": 2}]
+
+
+def test_nstore_repeated_variable_nan_matches_same_nan():
+    """NaN equals itself by bit pattern in the encoding, so (nan, nan) matches
+    (x, x) — plain != would reject it (NaN != NaN)"""
+    nan = float("nan")
+    with temp_hikv_db(pool_size=1) as db:
+        nstore(db, "rel", 2)
+        apply(db, nstore_add, "rel", (nan, nan))
+        res = apply(
+            db, lambda cnx: nstore_query(cnx, "rel", (Variable("x"), Variable("x")))
+        )
+        assert len(res) == 1
