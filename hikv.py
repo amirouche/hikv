@@ -975,6 +975,12 @@ def _start_worker_threads(hikv: Hikv, num_threads: Optional[int] = None) -> None
             f"pool_size must be a positive integer, got {num_threads}"
         )
 
+    # Fast path: once enough workers exist, don't touch worker_lock at all,
+    # so submits (readonly or not) and close() never block behind an
+    # in-flight write just to start threads
+    if len(hikv.worker_threads) >= num_threads:
+        return
+
     with hikv.worker_lock:
         # Don't start more threads than needed
         if len(hikv.worker_threads) >= num_threads:
@@ -1099,15 +1105,24 @@ def _apply_submit(
             raise ProgrammingError(
                 "this Hikv instance is closed; call new() to open the database again"
             )
-        # Start worker threads if not already running
+        # Start worker threads if not already running. Once enough workers
+        # exist this takes the fast path and never touches worker_lock.
         _start_worker_threads(hikv)
 
-        # Acquire lock for write operations
-        lock_held = False
-        if not readonly:
-            hikv.worker_lock.acquire()
-            lock_held = True
-        try:
+    # Serialize writes on worker_lock OUTSIDE the lifecycle lock, so a writer
+    # queued behind an in-flight write never blocks close() or readonly submits.
+    lock_held = False
+    if not readonly:
+        hikv.worker_lock.acquire()
+        lock_held = True
+    try:
+        with _lifecycle_lock:
+            # Re-check closed: close() may have run while we waited on the lock
+            if id(hikv) in _closed_dbs:
+                raise ProgrammingError(
+                    "this Hikv instance is closed; call new() to open the "
+                    "database again"
+                )
             # Create a result queue for this specific call
             result_queue = queue.Queue()
 
@@ -1118,11 +1133,11 @@ def _apply_submit(
             hikv.worker_queue.put(
                 (task_id, func, args, kwargs, result_queue, readonly)
             )
-        except BaseException:
-            if lock_held:
-                hikv.worker_lock.release()
-            raise
         return task_id, result_queue, lock_held
+    except BaseException:
+        if lock_held:
+            hikv.worker_lock.release()
+        raise
 
 
 async def apply_async(

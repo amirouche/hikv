@@ -1321,3 +1321,27 @@ def test_new_same_path_concurrent_race_single_winner(monkeypatch):
         path = db_path + suffix
         if os.path.exists(path):
             os.unlink(path)
+
+
+def test_readonly_apply_not_blocked_by_inflight_write():
+    """readonly applies skip the write lock: a read submitted while a write is
+    in flight runs concurrently (WAL snapshot) instead of waiting for the
+    write to finish"""
+    import threading
+    import time
+
+    with temp_hikv_db(pool_size=2) as db:
+
+        def slow_write(txn):
+            set(txn, b"w", b"1")
+            time.sleep(2.0)
+
+        t = threading.Thread(target=lambda: apply(db, slow_write))
+        t.start()
+        time.sleep(0.3)  # let the writer take worker_lock and start its task
+        t0 = time.monotonic()
+        # the uncommitted write is invisible to the WAL reader
+        assert apply(db, lambda cnx: query(cnx, b"w"), readonly=True) is None
+        elapsed = time.monotonic() - t0
+        t.join()
+        assert elapsed < 1.5, f"readonly apply blocked {elapsed:.2f}s behind a write"
