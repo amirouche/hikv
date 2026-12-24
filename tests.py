@@ -1406,3 +1406,31 @@ def test_close_keeps_file_reserved_while_worker_outlives_join(monkeypatch):
             path = db_path + suffix
             if os.path.exists(path):
                 os.unlink(path)
+
+
+def test_bbh_rejects_padded_or_non_hex_strings():
+    """A 64-char string with spaces passes bytes.fromhex (it ignores spaces)
+    but decodes to <32 bytes; BBH must reject it so keys stay decodable"""
+    with pytest.raises(ValueError):
+        BBH("ab " * 20 + "abcd")  # 64 chars, only 44 hex digits
+    with pytest.raises(ValueError):
+        BBH("zz" * 32)
+    with pytest.raises(ValueError):
+        BBH("ab" * 33)  # 66 chars
+    # canonical forms still accepted and equal
+    raw = b"x" * 32
+    assert BBH(raw) == BBH(raw.hex()) == BBH(raw.hex().upper())
+
+
+def test_bbh_make_bypass_rejected_at_encode():
+    """BBH._make bypasses __new__ validation; bytes_write must still reject
+    malformed values so it can never emit an undecodable key"""
+    with pytest.raises(ValueError):
+        bytes_write((BBH._make(["ab " * 20 + "abcd"]),))
+    with pytest.raises(ValueError):
+        bytes_write((BBH._make([b"too short"]),))
+
+
+def test_bbh_bytes_write_read_roundtrip_inside_tuple():
+    b = BBH(b"y" * 32)
+    assert bytes_read(bytes_write((b, "x"))) == (b, "x")
