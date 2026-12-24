@@ -116,6 +116,9 @@ _HIKV_BYTE_UUID = 0x0A
 _HIKV_BYTE_BBH = 0x0B
 
 
+_HEX_DIGITS = frozenset("0123456789abcdef")
+
+
 # BBH (Beyond Babel Hash) type for content-addressed references
 class BBH(namedtuple("BBH", ["value"])):
     """32-byte content-addressed hash, canonically stored as a lowercase hex string.
@@ -136,16 +139,14 @@ class BBH(namedtuple("BBH", ["value"])):
             value = value.hex()
         elif isinstance(value, str):
             value = value.lower()
-            if len(value) != 64:
+            # every character must be a hex digit: bytes.fromhex() ignores
+            # whitespace, so a 64-char string with spaces would pass a plain
+            # fromhex() check yet decode to fewer than 32 bytes
+            if len(value) != 64 or not _HEX_DIGITS.issuperset(value):
                 raise ValueError(
-                    f"BBH hex string must be exactly 64 characters, got {len(value)}"
+                    "BBH hex string must be exactly 64 hexadecimal characters, "
+                    f"got {value!r}"
                 )
-            try:
-                _builtin_bytes.fromhex(value)
-            except ValueError:
-                raise ValueError(
-                    f"BBH hex string must be hexadecimal, got {value!r}"
-                ) from None
         else:
             raise ValueError(
                 f"BBH value must be bytes or hex string, got {type(value)}"
@@ -216,13 +217,15 @@ def _bytes_write_one(value: Any, nested: bool = False) -> bytes:
                 )
             return _builtin_bytes([_HIKV_BYTE_BBH]) + value.value
         elif isinstance(value.value, str):
-            if len(value.value) != 64:
+            # re-validate here: BBH._make() bypasses __new__; the hex-digit
+            # check also guarantees the decoded payload is exactly 32 bytes
+            v = value.value.lower()
+            if len(v) != 64 or not _HEX_DIGITS.issuperset(v):
                 raise ValueError(
-                    f"BBH hex string must be exactly 64 characters, got {len(value.value)}"
+                    "BBH hex string must be exactly 64 hexadecimal characters, "
+                    f"got {value.value!r}"
                 )
-            return _builtin_bytes([_HIKV_BYTE_BBH]) + _builtin_bytes.fromhex(
-                value.value
-            )
+            return _builtin_bytes([_HIKV_BYTE_BBH]) + _builtin_bytes.fromhex(v)
         else:
             raise ValueError(
                 f"BBH value must be bytes or hex string, got {type(value.value)}"
