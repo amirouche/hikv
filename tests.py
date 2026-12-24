@@ -1462,3 +1462,33 @@ def test_nstore_repeated_variable_nan_matches_same_nan():
             db, lambda cnx: nstore_query(cnx, "rel", (Variable("x"), Variable("x")))
         )
         assert len(res) == 1
+
+
+def test_txn_sqlite_refuses_transaction_control():
+    """User code cannot COMMIT/ROLLBACK or switch journal mode through
+    txn.sqlite mid-transaction; apply() atomicity still holds"""
+    with temp_hikv_db(pool_size=1) as db:
+
+        def sneaky(txn):
+            set(txn, b"partial", b"1")
+            with pytest.raises(ProgrammingError):
+                txn.sqlite.execute("COMMIT")
+            with pytest.raises(ProgrammingError):
+                txn.sqlite.execute("PRAGMA journal_mode=DELETE")
+            raise ValueError("boom")
+
+        with pytest.raises(ValueError):
+            apply(db, sneaky)
+        # atomicity held: the partial write was rolled back with the txn
+        assert apply(db, lambda cnx: query(cnx, b"partial"), readonly=True) is None
+
+        # ordinary SQL through the guarded view still works
+        apply(db, lambda cnx: set(cnx, b"k", b"v"))
+        out = apply(
+            db,
+            lambda txn: txn.sqlite.execute(
+                "SELECT value FROM kv_store WHERE key = ?", (b"k",)
+            ).fetchone()[0],
+            readonly=True,
+        )
+        assert out == b"v"
