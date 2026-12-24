@@ -1278,3 +1278,217 @@ def test_reentrant_apply_async_from_worker():
         assert apply(db, outer) == b"1"
         assert apply(db, lambda cnx: query(cnx, b"inner")) == b"1"
         assert apply(db, lambda cnx: query(cnx, b"outer")) == b"1"
+
+
+def test_new_same_path_concurrent_race_single_winner(monkeypatch):
+    """The _open_dbs check-and-register in new() is atomic: two threads racing
+    new() on the same path get exactly one live instance; the loser raises
+    ProgrammingError"""
+    import queue
+    import threading
+    import time
+
+    class SlowQueue(queue.Queue):
+        def __init__(self, *a, **k):
+            # widen the window between the first check and the registration
+            time.sleep(0.5)
+            super().__init__(*a, **k)
+
+    with tempfile.NamedTemporaryFile(suffix=".db", delete=False) as tmp:
+        db_path = tmp.name
+    monkeypatch.setattr(queue, "Queue", SlowQueue)
+    outcomes = {}
+
+    def opener(tag):
+        try:
+            outcomes[tag] = new(db_path=db_path, pool_size=1)
+        except ProgrammingError as e:
+            outcomes[tag] = e
+
+    t1 = threading.Thread(target=opener, args=("A",))
+    t1.start()
+    time.sleep(0.2)
+    t2 = threading.Thread(target=opener, args=("B",))
+    t2.start()
+    t1.join()
+    t2.join()
+
+    winners = [v for v in outcomes.values() if isinstance(v, Hikv)]
+    losers = [v for v in outcomes.values() if isinstance(v, ProgrammingError)]
+    assert len(winners) == 1 and len(losers) == 1, outcomes
+    close(winners[0])
+    for suffix in ("", "-wal", "-shm"):
+        path = db_path + suffix
+        if os.path.exists(path):
+            os.unlink(path)
+
+
+def test_readonly_apply_not_blocked_by_inflight_write():
+    """readonly applies skip the write lock: a read submitted while a write is
+    in flight runs concurrently (WAL snapshot) instead of waiting for the
+    write to finish"""
+    import threading
+    import time
+
+    with temp_hikv_db(pool_size=2) as db:
+
+        def slow_write(txn):
+            set(txn, b"w", b"1")
+            time.sleep(2.0)
+
+        t = threading.Thread(target=lambda: apply(db, slow_write))
+        t.start()
+        time.sleep(0.3)  # let the writer take worker_lock and start its task
+        t0 = time.monotonic()
+        # the uncommitted write is invisible to the WAL reader
+        assert apply(db, lambda cnx: query(cnx, b"w"), readonly=True) is None
+        elapsed = time.monotonic() - t0
+        t.join()
+        assert elapsed < 1.5, f"readonly apply blocked {elapsed:.2f}s behind a write"
+
+
+def test_reentrant_apply_inherits_outer_readonly():
+    """A readonly outer apply stays readonly for reentrant calls: a nested
+    apply(readonly=False) raises on write and commits nothing"""
+    with temp_hikv_db(pool_size=1) as db:
+
+        def inner(txn):
+            set(txn, b"pwned", b"1")
+
+        def outer(txn):
+            apply(db, inner, readonly=False)
+
+        with pytest.raises(AssertionError):
+            apply(db, outer, readonly=True)
+        assert apply(db, lambda cnx: query(cnx, b"pwned"), readonly=True) is None
+
+        # a non-readonly outer can still write through a reentrant call
+        def outer_write(txn):
+            apply(db, inner, readonly=False)
+            return query(txn, b"pwned")
+
+        assert apply(db, outer_write) == b"1"
+
+
+def test_close_keeps_file_reserved_while_worker_outlives_join(monkeypatch):
+    """If a task outlives close()'s join timeout, the database file stays
+    reserved: new() on the same path raises ProgrammingError instead of
+    letting a second instance share the file with the still-running worker"""
+    import threading
+    import time
+
+    import hikv as hikv_module
+
+    monkeypatch.setattr(hikv_module, "_CLOSE_JOIN_TIMEOUT", 0.5)
+    with tempfile.NamedTemporaryFile(suffix=".db", delete=False) as tmp:
+        db_path = tmp.name
+    try:
+        db = new(db_path=db_path, pool_size=1)
+        started = threading.Event()
+        done = threading.Event()
+
+        def slow(txn):
+            started.set()
+            time.sleep(1.5)
+            done.set()
+
+        t = threading.Thread(target=lambda: apply(db, slow), daemon=True)
+        t.start()
+        assert started.wait(timeout=5)  # the worker has picked up the task
+        close(db)  # join times out after 0.5s; the worker is still running
+        assert not done.is_set()
+        with pytest.raises(ProgrammingError):
+            new(db_path=db_path, pool_size=1)
+        t.join(timeout=5)
+        assert done.is_set()
+    finally:
+        for suffix in ("", "-wal", "-shm"):
+            path = db_path + suffix
+            if os.path.exists(path):
+                os.unlink(path)
+
+
+def test_bbh_rejects_padded_or_non_hex_strings():
+    """A 64-char string with spaces passes bytes.fromhex (it ignores spaces)
+    but decodes to <32 bytes; BBH must reject it so keys stay decodable"""
+    with pytest.raises(ValueError):
+        BBH("ab " * 20 + "abcd")  # 64 chars, only 44 hex digits
+    with pytest.raises(ValueError):
+        BBH("zz" * 32)
+    with pytest.raises(ValueError):
+        BBH("ab" * 33)  # 66 chars
+    # canonical forms still accepted and equal
+    raw = b"x" * 32
+    assert BBH(raw) == BBH(raw.hex()) == BBH(raw.hex().upper())
+
+
+def test_bbh_make_bypass_rejected_at_encode():
+    """BBH._make bypasses __new__ validation; bytes_write must still reject
+    malformed values so it can never emit an undecodable key"""
+    with pytest.raises(ValueError):
+        bytes_write((BBH._make(["ab " * 20 + "abcd"]),))
+    with pytest.raises(ValueError):
+        bytes_write((BBH._make([b"too short"]),))
+
+
+def test_bbh_bytes_write_read_roundtrip_inside_tuple():
+    b = BBH(b"y" * 32)
+    assert bytes_read(bytes_write((b, "x"))) == (b, "x")
+
+
+def test_nstore_repeated_variable_equality_is_type_strict():
+    """(1, True) and (1, 1.0) must not match (x, x): the key encoding keeps
+    types distinct, so repeated-Variable equality must too (Python's != would
+    treat 1 == True == 1.0)"""
+    with temp_hikv_db(pool_size=1) as db:
+        nstore(db, "rel", 2)
+        apply(db, nstore_add, "rel", (1, True))
+        apply(db, nstore_add, "rel", (1, 1.0))
+        apply(db, nstore_add, "rel", (2, 2))
+        res = apply(
+            db, lambda cnx: nstore_query(cnx, "rel", (Variable("x"), Variable("x")))
+        )
+        assert res == [{"x": 2}]
+
+
+def test_nstore_repeated_variable_nan_matches_same_nan():
+    """NaN equals itself by bit pattern in the encoding, so (nan, nan) matches
+    (x, x) — plain != would reject it (NaN != NaN)"""
+    nan = float("nan")
+    with temp_hikv_db(pool_size=1) as db:
+        nstore(db, "rel", 2)
+        apply(db, nstore_add, "rel", (nan, nan))
+        res = apply(
+            db, lambda cnx: nstore_query(cnx, "rel", (Variable("x"), Variable("x")))
+        )
+        assert len(res) == 1
+
+
+def test_txn_sqlite_refuses_transaction_control():
+    """User code cannot COMMIT/ROLLBACK or switch journal mode through
+    txn.sqlite mid-transaction; apply() atomicity still holds"""
+    with temp_hikv_db(pool_size=1) as db:
+
+        def sneaky(txn):
+            set(txn, b"partial", b"1")
+            with pytest.raises(ProgrammingError):
+                txn.sqlite.execute("COMMIT")
+            with pytest.raises(ProgrammingError):
+                txn.sqlite.execute("PRAGMA journal_mode=DELETE")
+            raise ValueError("boom")
+
+        with pytest.raises(ValueError):
+            apply(db, sneaky)
+        # atomicity held: the partial write was rolled back with the txn
+        assert apply(db, lambda cnx: query(cnx, b"partial"), readonly=True) is None
+
+        # ordinary SQL through the guarded view still works
+        apply(db, lambda cnx: set(cnx, b"k", b"v"))
+        out = apply(
+            db,
+            lambda txn: txn.sqlite.execute(
+                "SELECT value FROM kv_store WHERE key = ?", (b"k",)
+            ).fetchone()[0],
+            readonly=True,
+        )
+        assert out == b"v"

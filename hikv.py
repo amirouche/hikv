@@ -10,6 +10,7 @@ import inspect
 import itertools
 import os
 import queue
+import re
 import sqlite3
 import struct
 import threading
@@ -59,6 +60,9 @@ _closed_dbs: Dict[int, "Hikv"] = {}
 # closed-marking + sentinel enqueue, so a task is never queued behind a
 # shutdown sentinel (which would hang apply() forever).
 _lifecycle_lock = threading.Lock()
+
+# How long close() waits for each worker thread to finish its current task
+_CLOSE_JOIN_TIMEOUT = 5.0
 
 # SQLite keywords (https://sqlite.org/lang_keywords.html); table names that
 # are keywords are rejected because they are interpolated into SQL unquoted.
@@ -113,6 +117,9 @@ _HIKV_BYTE_UUID = 0x0A
 _HIKV_BYTE_BBH = 0x0B
 
 
+_HEX_DIGITS = frozenset("0123456789abcdef")
+
+
 # BBH (Beyond Babel Hash) type for content-addressed references
 class BBH(namedtuple("BBH", ["value"])):
     """32-byte content-addressed hash, canonically stored as a lowercase hex string.
@@ -133,16 +140,14 @@ class BBH(namedtuple("BBH", ["value"])):
             value = value.hex()
         elif isinstance(value, str):
             value = value.lower()
-            if len(value) != 64:
+            # every character must be a hex digit: bytes.fromhex() ignores
+            # whitespace, so a 64-char string with spaces would pass a plain
+            # fromhex() check yet decode to fewer than 32 bytes
+            if len(value) != 64 or not _HEX_DIGITS.issuperset(value):
                 raise ValueError(
-                    f"BBH hex string must be exactly 64 characters, got {len(value)}"
+                    "BBH hex string must be exactly 64 hexadecimal characters, "
+                    f"got {value!r}"
                 )
-            try:
-                _builtin_bytes.fromhex(value)
-            except ValueError:
-                raise ValueError(
-                    f"BBH hex string must be hexadecimal, got {value!r}"
-                ) from None
         else:
             raise ValueError(
                 f"BBH value must be bytes or hex string, got {type(value)}"
@@ -213,13 +218,15 @@ def _bytes_write_one(value: Any, nested: bool = False) -> bytes:
                 )
             return _builtin_bytes([_HIKV_BYTE_BBH]) + value.value
         elif isinstance(value.value, str):
-            if len(value.value) != 64:
+            # re-validate here: BBH._make() bypasses __new__; the hex-digit
+            # check also guarantees the decoded payload is exactly 32 bytes
+            v = value.value.lower()
+            if len(v) != 64 or not _HEX_DIGITS.issuperset(v):
                 raise ValueError(
-                    f"BBH hex string must be exactly 64 characters, got {len(value.value)}"
+                    "BBH hex string must be exactly 64 hexadecimal characters, "
+                    f"got {value.value!r}"
                 )
-            return _builtin_bytes([_HIKV_BYTE_BBH]) + _builtin_bytes.fromhex(
-                value.value
-            )
+            return _builtin_bytes([_HIKV_BYTE_BBH]) + _builtin_bytes.fromhex(v)
         else:
             raise ValueError(
                 f"BBH value must be bytes or hex string, got {type(value.value)}"
@@ -365,6 +372,46 @@ Hikv = namedtuple(
 HikvCnx = namedtuple("HikvCnx", ["hikv", "sqlite"])
 
 
+# Statements that would break hikv's transaction/locking guarantees if user
+# code ran them on the exposed connection mid-transaction
+_FORBIDDEN_SQL = re.compile(
+    r"(?:^|;)\s*(BEGIN|COMMIT|ROLLBACK|END|SAVEPOINT|RELEASE|ATTACH|DETACH|VACUUM)\b",
+    re.IGNORECASE,
+)
+_FORBIDDEN_PRAGMA = re.compile(
+    r"(?:^|;)\s*PRAGMA\s+(journal_mode|locking_mode)\b", re.IGNORECASE
+)
+
+
+class _GuardedSqlite:
+    """Wrapper around the sqlite3.Connection exposed to user functions via
+    HikvTxn.sqlite: delegates everything, but refuses transaction-control
+    statements, so user code cannot commit or roll back mid-transaction or
+    switch journal/locking mode behind hikv's back. Internal hikv code uses
+    the raw connection via txn.cnx.sqlite."""
+
+    def __init__(self, sqlite):
+        self._sqlite = sqlite
+
+    def _check(self, sql: str) -> None:
+        if _FORBIDDEN_SQL.search(sql) or _FORBIDDEN_PRAGMA.search(sql):
+            raise ProgrammingError(
+                "transaction control is managed by hikv; refusing to execute: "
+                + sql.strip().splitlines()[0][:80]
+            )
+
+    def execute(self, sql, *args, **kwargs):
+        self._check(sql)
+        return self._sqlite.execute(sql, *args, **kwargs)
+
+    def executescript(self, sql, *args, **kwargs):
+        self._check(sql)
+        return self._sqlite.executescript(sql, *args, **kwargs)
+
+    def __getattr__(self, name):
+        return getattr(self._sqlite, name)
+
+
 class HikvTxn(namedtuple("HikvTxn", ["cnx", "readonly"])):
     """A transaction handle.
 
@@ -373,7 +420,11 @@ class HikvTxn(namedtuple("HikvTxn", ["cnx", "readonly"])):
     (asserts are compiled out under ``python -O``).
 
     Exposes the underlying connection's attributes so it can be used
-    interchangeably with HikvCnx by user functions.
+    interchangeably with HikvCnx by user functions. ``sqlite`` is a guarded
+    view (_GuardedSqlite): transaction-control statements (COMMIT, SAVEPOINT,
+    journal_mode changes, ...) are refused so user code cannot break the
+    transaction hikv is running. ``cnx`` is internal — hikv code uses it to
+    reach the raw connection.
     """
 
     __slots__ = ()
@@ -387,15 +438,16 @@ class HikvTxn(namedtuple("HikvTxn", ["cnx", "readonly"])):
 
     @property
     def sqlite(self):
-        return self.cnx.sqlite
+        return _GuardedSqlite(self.cnx.sqlite)
 
 
 _hikv_savepoint_ids = itertools.count()
 
-# thread ident -> HikvCnx of hikv worker threads, so a reentrant apply() from
-# inside a worker can run inline on the worker's own connection instead of
-# deadlocking on the non-reentrant worker lock
-_worker_connections: Dict[int, HikvCnx] = {}
+# thread ident -> HikvTxn of hikv worker threads (the txn carries the current
+# task's readonly flag), so a reentrant apply() from inside a worker can run
+# inline on the worker's own connection instead of deadlocking on the
+# non-reentrant worker lock
+_worker_connections: Dict[int, HikvTxn] = {}
 _worker_connections_lock = threading.Lock()
 
 
@@ -764,18 +816,28 @@ def _nstore_bind_pattern(pattern: Tuple, bindings: Dict[str, Any]) -> Tuple:
     )
 
 
+def _encoded_equal(a: Any, b: Any) -> bool:
+    """Type-strict value equality: same type and same encoded bytes, matching
+    the key encoding where 1, 1.0 and True are distinct and NaN equals itself
+    by bit pattern."""
+    return bytes_write((a,)) == bytes_write((b,))
+
+
 def _nstore_bind_tuple(
     pattern: Tuple, tuple_items: Tuple, seed: Dict[str, Any]
 ) -> Optional[Dict[str, Any]]:
     """Bind variables in pattern to values from matching tuple.
 
     Returns None when the tuple does not match: a Variable that appears more
-    than once in the pattern must bind to the same value at every position.
+    than once in the pattern must bind to the same value (by encoding, i.e.
+    type-strict) at every position.
     """
     result = dict(seed)
     for pattern_item, tuple_item in zip(pattern, tuple_items):
         if isinstance(pattern_item, Variable):
-            if pattern_item.name in result and result[pattern_item.name] != tuple_item:
+            if pattern_item.name in result and not _encoded_equal(
+                result[pattern_item.name], tuple_item
+            ):
                 return None
             result[pattern_item.name] = tuple_item
     return result
@@ -845,11 +907,13 @@ def nstore_query(
         bindings = new_bindings
 
     # Multiple patterns can produce the same binding via different paths;
-    # return each distinct binding once, preserving order
+    # return each distinct binding once, preserving order. The marker uses the
+    # encoded values so bindings that differ only by type (1 vs 1.0 vs True)
+    # stay distinct, matching _encoded_equal.
     seen = _builtin_set()
     out = []
     for binding in bindings:
-        marker = tuple(sorted(binding.items()))
+        marker = tuple(sorted((k, bytes_write((v,))) for k, v in binding.items()))
         if marker not in seen:
             seen.add(marker)
             out.append(binding)
@@ -916,7 +980,7 @@ def _hikv_worker(hikv: Hikv) -> None:
     """
     cnx = _hikv_new_connection(hikv)
     with _worker_connections_lock:
-        _worker_connections[threading.get_ident()] = cnx
+        _worker_connections[threading.get_ident()] = HikvTxn(cnx, False)
 
     try:
         while True:
@@ -925,6 +989,8 @@ def _hikv_worker(hikv: Hikv) -> None:
                 hikv.worker_queue.task_done()
                 break
             task_id, func, args, kwargs, result_queue, readonly = task
+            with _worker_connections_lock:
+                _worker_connections[threading.get_ident()] = HikvTxn(cnx, readonly)
             try:
                 if not cnx.sqlite.in_transaction:
                     cnx.sqlite.execute("BEGIN")
@@ -956,7 +1022,7 @@ def _hikv_worker(hikv: Hikv) -> None:
                     pass
                 cnx = _hikv_new_connection(hikv)
                 with _worker_connections_lock:
-                    _worker_connections[threading.get_ident()] = cnx
+                    _worker_connections[threading.get_ident()] = HikvTxn(cnx, readonly)
             finally:
                 hikv.worker_queue.task_done()
     finally:
@@ -974,6 +1040,12 @@ def _start_worker_threads(hikv: Hikv, num_threads: Optional[int] = None) -> None
         raise ProgrammingError(
             f"pool_size must be a positive integer, got {num_threads}"
         )
+
+    # Fast path: once enough workers exist, don't touch worker_lock at all,
+    # so submits (readonly or not) and close() never block behind an
+    # in-flight write just to start threads
+    if len(hikv.worker_threads) >= num_threads:
+        return
 
     with hikv.worker_lock:
         # Don't start more threads than needed
@@ -1069,21 +1141,26 @@ def _apply_reentrant(
 
     Returns (handled, result). A reentrant call runs on the worker's own
     connection inside the current transaction, using a savepoint, instead of
-    enqueueing a task that the busy worker could never run (deadlock).
+    enqueueing a task that the busy worker could never run (deadlock). The
+    readonly flag is inherited from the outer transaction (effective readonly
+    is the OR of both), so a readonly apply can never commit writes through a
+    nested non-readonly call.
     """
     with _worker_connections_lock:
-        worker_cnx = _worker_connections.get(threading.get_ident())
-    if worker_cnx is None or worker_cnx.hikv is not hikv:
+        worker_txn = _worker_connections.get(threading.get_ident())
+    if worker_txn is None or worker_txn.hikv is not hikv:
         return False, None
+    effective_readonly = readonly or worker_txn.readonly
+    sqlite = worker_txn.cnx.sqlite  # raw connection: savepoints are hikv-internal
     savepoint = "hikv_sp_%d" % next(_hikv_savepoint_ids)
-    worker_cnx.sqlite.execute("SAVEPOINT %s" % savepoint)
+    sqlite.execute("SAVEPOINT %s" % savepoint)
     try:
-        out = func(HikvTxn(worker_cnx, readonly), *args, **kwargs)
+        out = func(HikvTxn(worker_txn.cnx, effective_readonly), *args, **kwargs)
     except BaseException:
-        worker_cnx.sqlite.execute("ROLLBACK TO %s" % savepoint)
-        worker_cnx.sqlite.execute("RELEASE %s" % savepoint)
+        sqlite.execute("ROLLBACK TO %s" % savepoint)
+        sqlite.execute("RELEASE %s" % savepoint)
         raise
-    worker_cnx.sqlite.execute("RELEASE %s" % savepoint)
+    sqlite.execute("RELEASE %s" % savepoint)
     return True, out
 
 
@@ -1099,15 +1176,24 @@ def _apply_submit(
             raise ProgrammingError(
                 "this Hikv instance is closed; call new() to open the database again"
             )
-        # Start worker threads if not already running
+        # Start worker threads if not already running. Once enough workers
+        # exist this takes the fast path and never touches worker_lock.
         _start_worker_threads(hikv)
 
-        # Acquire lock for write operations
-        lock_held = False
-        if not readonly:
-            hikv.worker_lock.acquire()
-            lock_held = True
-        try:
+    # Serialize writes on worker_lock OUTSIDE the lifecycle lock, so a writer
+    # queued behind an in-flight write never blocks close() or readonly submits.
+    lock_held = False
+    if not readonly:
+        hikv.worker_lock.acquire()
+        lock_held = True
+    try:
+        with _lifecycle_lock:
+            # Re-check closed: close() may have run while we waited on the lock
+            if id(hikv) in _closed_dbs:
+                raise ProgrammingError(
+                    "this Hikv instance is closed; call new() to open the "
+                    "database again"
+                )
             # Create a result queue for this specific call
             result_queue = queue.Queue()
 
@@ -1118,11 +1204,11 @@ def _apply_submit(
             hikv.worker_queue.put(
                 (task_id, func, args, kwargs, result_queue, readonly)
             )
-        except BaseException:
-            if lock_held:
-                hikv.worker_lock.release()
-            raise
         return task_id, result_queue, lock_held
+    except BaseException:
+        if lock_held:
+            hikv.worker_lock.release()
+        raise
 
 
 async def apply_async(
@@ -1164,20 +1250,11 @@ async def apply_async(
     # If called from one of this instance's worker threads (e.g. a nested
     # event loop inside fn), run inline via a savepoint: enqueueing a task
     # would deadlock the busy worker. This check must happen on the calling
-    # thread, before any delegation to the executor.
-    with _worker_connections_lock:
-        worker_cnx = _worker_connections.get(threading.get_ident())
-    if worker_cnx is not None and worker_cnx.hikv is hikv:
-        savepoint = "hikv_sp_%d" % next(_hikv_savepoint_ids)
-        worker_cnx.sqlite.execute("SAVEPOINT %s" % savepoint)
-        try:
-            out = func(HikvTxn(worker_cnx, readonly), *args, **kwargs)
-        except BaseException:
-            worker_cnx.sqlite.execute("ROLLBACK TO %s" % savepoint)
-            worker_cnx.sqlite.execute("RELEASE %s" % savepoint)
-            raise
-        worker_cnx.sqlite.execute("RELEASE %s" % savepoint)
-        return out
+    # thread, before any delegation to the executor. _apply_reentrant also
+    # makes the readonly flag inherit the outer transaction's.
+    handled, out = _apply_reentrant(hikv, func, args, kwargs, readonly)
+    if handled:
+        return cast(T, out)
     # Run the whole blocking apply() (locks, enqueue, wait, release) on one
     # executor thread, so the event loop is never blocked. One executor
     # thread per in-flight call keeps the lock ordering acyclic: executor
@@ -1423,22 +1500,30 @@ def close(hikv: Hikv) -> None:
     After close(), the file can be opened again with a fresh new() instance.
     close() is terminal and idempotent: apply() on a closed instance raises
     ProgrammingError instead of resurrecting worker threads.
+
+    Workers are joined with a timeout (_CLOSE_JOIN_TIMEOUT). The file is only
+    released once every worker has exited; if a task outlived the timeout,
+    the path stays reserved (new() on it raises ProgrammingError) so a new
+    instance can never share the file with a still-running old worker.
     """
     with _lifecycle_lock:
         if id(hikv) in _closed_dbs:
             return
         _closed_dbs[id(hikv)] = hikv
         real = os.path.realpath(hikv.db_path)
-        with _open_dbs_lock:
-            if _open_dbs.get(real) is hikv:
-                del _open_dbs[real]
         # Shutdown sentinel, one per worker; queued after any pending tasks.
         # The lifecycle lock guarantees no task can be enqueued after these.
         for _ in hikv.worker_threads:
             hikv.worker_queue.put(None)
-    for thread in hikv.worker_threads:
-        thread.join(timeout=5)
+    threads = list(hikv.worker_threads)
+    for thread in threads:
+        thread.join(timeout=_CLOSE_JOIN_TIMEOUT)
     hikv.worker_threads.clear()
+    # Release the file only once no worker can still write to it
+    if all(not thread.is_alive() for thread in threads):
+        with _open_dbs_lock:
+            if _open_dbs.get(real) is hikv:
+                del _open_dbs[real]
 
 
 def new(
@@ -1504,10 +1589,17 @@ def new(
         name=name,
     )
 
-    with _open_dbs_lock:
-        _open_dbs[real] = hikv
-
     try:
+        # Check-and-register atomically: two threads racing new() on the same
+        # path must not both end up with a live instance
+        with _open_dbs_lock:
+            if real in _open_dbs:
+                raise ProgrammingError(
+                    f"another Hikv instance is already open on {db_path!r}; "
+                    "call close() on it first"
+                )
+            _open_dbs[real] = hikv
+
         # Initialize the table with key and value BLOB fields
         cnx = sqlite3.connect(hikv.db_path, check_same_thread=False)
         _cur = cnx.execute("PRAGMA journal_mode=WAL")
