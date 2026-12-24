@@ -1368,3 +1368,41 @@ def test_reentrant_apply_inherits_outer_readonly():
             return query(txn, b"pwned")
 
         assert apply(db, outer_write) == b"1"
+
+
+def test_close_keeps_file_reserved_while_worker_outlives_join(monkeypatch):
+    """If a task outlives close()'s join timeout, the database file stays
+    reserved: new() on the same path raises ProgrammingError instead of
+    letting a second instance share the file with the still-running worker"""
+    import threading
+    import time
+
+    import hikv as hikv_module
+
+    monkeypatch.setattr(hikv_module, "_CLOSE_JOIN_TIMEOUT", 0.5)
+    with tempfile.NamedTemporaryFile(suffix=".db", delete=False) as tmp:
+        db_path = tmp.name
+    try:
+        db = new(db_path=db_path, pool_size=1)
+        started = threading.Event()
+        done = threading.Event()
+
+        def slow(txn):
+            started.set()
+            time.sleep(1.5)
+            done.set()
+
+        t = threading.Thread(target=lambda: apply(db, slow), daemon=True)
+        t.start()
+        assert started.wait(timeout=5)  # the worker has picked up the task
+        close(db)  # join times out after 0.5s; the worker is still running
+        assert not done.is_set()
+        with pytest.raises(ProgrammingError):
+            new(db_path=db_path, pool_size=1)
+        t.join(timeout=5)
+        assert done.is_set()
+    finally:
+        for suffix in ("", "-wal", "-shm"):
+            path = db_path + suffix
+            if os.path.exists(path):
+                os.unlink(path)

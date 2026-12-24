@@ -60,6 +60,9 @@ _closed_dbs: Dict[int, "Hikv"] = {}
 # shutdown sentinel (which would hang apply() forever).
 _lifecycle_lock = threading.Lock()
 
+# How long close() waits for each worker thread to finish its current task
+_CLOSE_JOIN_TIMEOUT = 5.0
+
 # SQLite keywords (https://sqlite.org/lang_keywords.html); table names that
 # are keywords are rejected because they are interpolated into SQL unquoted.
 _SQLITE_KEYWORDS = frozenset("""
@@ -1436,22 +1439,30 @@ def close(hikv: Hikv) -> None:
     After close(), the file can be opened again with a fresh new() instance.
     close() is terminal and idempotent: apply() on a closed instance raises
     ProgrammingError instead of resurrecting worker threads.
+
+    Workers are joined with a timeout (_CLOSE_JOIN_TIMEOUT). The file is only
+    released once every worker has exited; if a task outlived the timeout,
+    the path stays reserved (new() on it raises ProgrammingError) so a new
+    instance can never share the file with a still-running old worker.
     """
     with _lifecycle_lock:
         if id(hikv) in _closed_dbs:
             return
         _closed_dbs[id(hikv)] = hikv
         real = os.path.realpath(hikv.db_path)
-        with _open_dbs_lock:
-            if _open_dbs.get(real) is hikv:
-                del _open_dbs[real]
         # Shutdown sentinel, one per worker; queued after any pending tasks.
         # The lifecycle lock guarantees no task can be enqueued after these.
         for _ in hikv.worker_threads:
             hikv.worker_queue.put(None)
-    for thread in hikv.worker_threads:
-        thread.join(timeout=5)
+    threads = list(hikv.worker_threads)
+    for thread in threads:
+        thread.join(timeout=_CLOSE_JOIN_TIMEOUT)
     hikv.worker_threads.clear()
+    # Release the file only once no worker can still write to it
+    if all(not thread.is_alive() for thread in threads):
+        with _open_dbs_lock:
+            if _open_dbs.get(real) is hikv:
+                del _open_dbs[real]
 
 
 def new(

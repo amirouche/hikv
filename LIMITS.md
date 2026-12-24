@@ -42,7 +42,9 @@ limitations. See `README.md` for the feature overview.
   small entry per closed instance.
 - **`close()` joins workers with a 5 s timeout.** A task still running
   longer than that may outlive the `close()` call; no new tasks are accepted
-  after close.
+  after close, and the file stays reserved (a fresh `new()` on the same path
+  raises `ProgrammingError`) until every worker has exited, so a slow task
+  can never share the file with a new instance.
 - **Table name** must be a valid non-keyword identifier; it is interpolated
   into SQL unquoted (validated, not quoted). `CREATE TABLE IF NOT EXISTS`
   does not check an existing table's schema — reusing a file whose table
